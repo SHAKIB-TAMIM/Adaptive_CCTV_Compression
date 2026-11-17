@@ -1,0 +1,24 @@
+% diagrams/roi_pipeline.tex — ROI generation pipeline (edge side).
+% Verified against edge-node/detector.py (priority_for_class) and
+% edge-node/capture_stream.py (merge_rois, Phase-4 8-px dilation cache).
+% Five stages in one row with generous gaps: no box or label overlap.
+\begin{center}
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  proc/.style={rectangle, draw, thick, rounded corners, fill=white,
+    text width=2.3cm, minimum height=1.15cm, align=center, inner sep=4pt},
+  arrow/.style={->, >=stealth, thick}
+]
+\node[proc] (d) at (-5.70,0) {YOLOv8n boxes\\{\scriptsize class + conf}};
+\node[proc] (p) at (-2.85,0) {Priority map\\{\scriptsize HIGH / MED / LOW}};
+\node[proc] (m) at (0,0) {Merge + TTL\\{\scriptsize IoU 0.30, 30 fr}};
+\node[proc] (dl) at (2.85,0) {Dilate 8 px\\{\scriptsize union mask}};
+\node[proc] (al) at (5.70,0) {Allocator\\{\scriptsize ROI vs bg}};
+\draw[arrow] (d) -- (p);
+\draw[arrow] (p) -- (m);
+\draw[arrow] (m) -- (dl);
+\draw[arrow] (dl) -- (al);
+\end{tikzpicture}%
+}
+\end{center}

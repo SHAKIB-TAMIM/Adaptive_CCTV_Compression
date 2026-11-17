@@ -1,0 +1,46 @@
+\section{Project and Timeline Management}
+
+\subsection{Completion Timeline}
+
+The project was conducted in the period October 2025 to September 2026 and was structured into thirteen major activities covering the complete development and evaluation cycle. These included idea generation and feasibility analysis, literature review and research planning, system architecture and ROI pipeline design, prototype development, poster presentation, edge node refinement, server-side development, dashboard enhancement, system integration, real time testing and evaluation, optimisation and bandwidth reduction testing, final improvements and system stabilisation and documentation and thesis writing. The activities were conducted sequentially with planned overlaps where appropriate and culminated in the final documentation and thesis preparation stage.
+
+The experimental evaluation within this overall development timeline consisted of five main stages: (1) prototype construction (edge node, server and dashboard); (2) probing of public dataset (Phase~1, 88.7~s and 514 inferences); (3) calibration analysis (Phase~2, 176.1~s and 473 inferences); (4) forensic integrity testing (Phase~3, 470 frames per case) and  (5) the locked baseline comparison (Phase 4, approximately 3.0 hours wall clock time, or 10,812 s, 33 encodes on CPU-only hardware).
+
+The execution command, timestamp, Git commit and hardware provenance for each experiment are stored in each experiment directory, providing a traceable audit trail for the experiments reported throughout this thesis.
+
+
+\subsection{Gantt Chart}
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=1\textwidth]{diagrams/rendered/gantt.png}
+\end{center}
+\caption{Gantt chart of the project timeline (Oct 2025-Sep 2026)}
+\label{fig:gantt-chart}
+\end{figure}
+
+\subsection{Financial Statement}
+
+No specialized hardware was procured. All experiments ran on an existing CPU only machine (Intel i3-6006U, no GPU) with commodity cameras, open source software (Python, FFmpeg, YOLOv8n weights, Node.js, Next.js) and locally assembled datasets. The project therefore incurred no significant hardware or licensing cost.
+
+\subsubsection{Budget Justification}
+
+The zero procurement budget is justified by the deployment scenario itself. The system is designed for low cost, CPU only operation, so developing and evaluating it on exactly such hardware strengthens rather than weakens the validity of the reported behaviour.
+
+\section{Skills Developed}
+
+The project consisted of computer vision with YOLOv8n detection, ROI geometry and temporal persistence; video coding with FFmpeg, HEVC, GOP and bitrate control and PSNR/SSIM/VMAF metrology and full-stack development with Python edge services, Node.js/Express servers and Next.js dashboards. It also demanded careful experimental methodology such as frozen evaluation protocols, provenance recording, group aware splitting, pre-registered forensic expectations and explicit per-comparison BD-rate validity gating. The technical parts were complemented by academic writing respecting a strict discipline of evidence, including transparent reporting of negative results.
+
+\section{Challenges Faced and Overcome}
+
+The principal challenges were methodological rather than purely technical. Concentrating all calibration positives in one video forced an honest degeneracy analysis instead of a headline metric; the foreground/background split's collapse on moving camera content forced a negative result narrative instead of a success story and insufficient rate distortion overlap forced a ladder redesign with method specific operating points and per comparison validity gating rather than resurrecting older logs. Each was resolved by weakening the claim to match the evidence which is the central professional lesson of the work.
+
+\section{Applications of Learning}
+
+The evidence discipline practices adopted here provenance files, evidence matrices, claim audits, number consistency checks and explicit NOT AVAILABLE markings transfer directly to any future engineering or research role in which measurements inform decisions.
+
+\section{Future Goals}
+
+The authors intend to build on the combination of deployable system development and rigorous evaluation by extending ROI construction methods, including motion-compensated backgrounds and learned priors \cite{Zhao2025ASVC}, validating the approach across broader scene types, codecs and datasets.
+

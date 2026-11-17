@@ -15,7 +15,12 @@ build/
 .env
 
 # Evaluation & Results (large generated files)
-/evaluation/
+# evaluation/ CODE is tracked (reproducibility, task 6.7); only its
+# generated output folders are ignored.
+/evaluation/results/
+/evaluation/ablation_results/
+/evaluation/benchmark_results/
+/evaluation/sota_results/
 /experiments/
 /outputs/
 
@@ -25,3 +30,15 @@ build/
 /FINAL_THESIS_BOOK_ADAPTIVE_CCTV_ROI/
 /Latex Format Final BOOK/
 /thesis files/
+# LaTeX build byproducts (thesis sources and PDFs are tracked)
+*.aux
+*.bbl
+*.blg
+*.lof
+*.lot
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+Final_Thesis_Paper_1/**/*.log

@@ -1,0 +1,253 @@
+\section{Overview of Experiments}
+
+Four evaluation phases were executed against frozen code with provenance recording (Phases~1--3: git commit \texttt{7e08016}; Phase~4 final locked run: git commit \texttt{5d42689}; CPU only Intel i3-6006U, no GPU). Phase~1 probed public datasets (CDnet-2014, UCF-Crime; 514 sampled inferences, 0 skipped/failed, 88.7 s). Phase~2 calibrated the risk score over 64 labelled seconds (473 inferences, 176.1 s) under Leave One Video Out. Phase~3 tested forensic integrity over 470 frames per case. Phase 4 ran the final locked baseline comparison (v5 common ladder; 32 valid outputs: 24 primary, 8 control; about 3.3 hours wall clock, 11{,}793.7 s; evidence in \texttt{experiments/phase4\_sota\_v5\_common\_ladder\_20261024}). This chapter reports each phase in RESULT $\rightarrow$ EVIDENCE $\rightarrow$ INTERPRETATION $\rightarrow$ LIMITATION order. Numbers below are taken verbatim from the referenced CSV and JSON evidence files. All plots in this chapter were rendered from those same evidence files and no plotted value is hand entered.
+
+\section{Phase 1: Public Dataset Observations}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_phase1_overview.png}
+\caption{Phase~1 overview from \epath{cdnet\_scene\_results.csv} and \epath{ucf\_video\_results.csv}: mean $\pm$ standard deviation risk with CDnet motion agreement.}
+
+\label{fig:phase1-overview}
+\end{figure}
+
+\subsection{CDnet-2014}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Phase~1 CDnet-2014 results (confidence 0.30, every 30th frame, hour fixed to 14)}
+\label{tab:phase1-cdnet}
+\begin{tabular}{|l|c|c|c|c|c|}
+\hline
+\textbf{Scene} & \textbf{Samp.} & \textbf{Risk} & \textbf{Det.} & \textbf{Agr.} & \textbf{TP/FP/FN} \\
+\hline
+highway & 57 (41 in ROI) & 0.563 $\pm$ 0.234 & 0.983 & 0.976 & 40/0/1 \\
+pedestrians & 37 (27 in ROI) & 0.492 $\pm$ 0.264 & 1.000 & 0.778 & 21/6/0 \\
+streetCornerAtNight & 174 (147 in ROI) & 0.024 $\pm$ 0.056 & 0.121 & 0.803 & 10/8/21\footnotemark \\
+\hline
+\end{tabular}
+\end{table}
+\footnotetext{TN = 108 for streetCornerAtNight; TN = 0 for highway and pedestrians (temporal ROI contains motion throughout).}
+
+\textbf{RESULT:} On \texttt{highway}, the risk score averaged $0.563 \pm 0.234$, with agreement of 0.976 (40 TP, 0 FP, 1 FN). \textbf{EVIDENCE:} \epath{experiments/phase1\_public/cdnet\_scene\_results.csv}. \textbf{INTERPRETATION:} Persistent person/vehicle activity fills the temporal ROI, so detection presence aligns closely with ground truth motion and the risk score remains in the ALERT band. \textbf{LIMITATION:} The temporal ROI contains almost no negative samples (TN = 0); therefore, agreement primarily reflects recall-like behaviour rather than balanced accuracy. The hour was fixed to 14 for comparability, which is artificial for the night scene. 
+
+\textbf{RESULT:} On \texttt{pedestrians}, the risk score averaged $0.492 \pm 0.264$, with agreement of 0.778 (21 TP, 6 FP, 0 FN). \textbf{INTERPRETATION:} The detector fires reliably (detection rate 1.0) but produces false positives relative to the motion ground truth, indicating that the detector presence signal is broader than the pixel motion ground truth. \textbf{LIMITATION:} The same single class positive caveat applies as for \texttt{highway}.
+
+\textbf{RESULT:} On \texttt{streetCornerAtNight}, the risk score averaged $0.024 \pm 0.056$, with a detection rate of 0.121 and agreement of 0.803 (10 TP, 108 TN, 8 FP, 21 FN). \textbf{INTERPRETATION:} Under night conditions, with the hour artificially fixed to 14 (no night bonus) and CPU only YOLOv8n at 640 pixel input width, the detector largely misses the scene's motion content; the high TN count sustains agreement despite 21 false negatives. \textbf{LIMITATION:} This scene exposes both the detector's night weakness and the limitation of fixing the hour.
+
+\subsection{UCF-Crime}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Phase~1 UCF-Crime results (clip level labels; Fighting002 training split, annotation pack absent)}
+\label{tab:phase1-ucf}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Video} & \textbf{Label} & \textbf{Risk mean $\pm$ std} & \textbf{Detect.\ rate} & \textbf{Samples} \\
+\hline
+Normal\_015 & normal & 0.467 $\pm$ 0.360 & 0.938 & 16 \\
+Normal\_050 & normal & 0.994 $\pm$ 0.033 & 1.000 & 140 \\
+Fighting002 & abnormal & 0.068 $\pm$ 0.135 & 0.311 & 90 \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{RESULT:} \texttt{Normal\_050} (normal label) scored a risk of approximately 0.994, whereas \texttt{Fighting002} (abnormal label) scored approximately 0.068, with a detection rate of 0.311. \textbf{EVIDENCE:} \epath{experiments/phase1\_public/ucf\_video\_results.csv} and \epath{annotation\_check.json}. \textbf{INTERPRETATION:} This inversion is expected when the two quantities are interpreted correctly: the heuristic risk score measures detected object/ROI importance, so crowded normal scenes can score highly  whereas UCF-Crime anomaly labels describe video level abnormal events; a distant fight with few confident detections can therefore score low. High risk does \textit{not} imply anomaly and the two concepts are not equivalent. \textbf{LIMITATION:} \texttt{Fighting002} is from the training split, for which the annotation package was unavailable; therefore, only the clip level label was used and no frame level ground truth evaluation is claimed.
+
+
+\section{Phase 2: Calibration Analysis}
+
+\subsection{Label Basis}
+
+The calibration set comprises 64 seconds (17 positive and 47 negative) from \texttt{day\_person}, \texttt{day\_empty} and \texttt{night}. Labels were manually and visually verified with YOLO used only as an aid; one night false positive at second 12 caused by a traffic cone was corrected. All 17 positive samples originate from the single video \texttt{day\_person}. The fitted model is $P(y{=}1)=\mathrm{sigmoid}(a+b\cdot\mathrm{risk})$, using frozen per second mean risk as the predictor.
+
+
+\subsection{ LOVO(Leave One Video Out) Behaviour}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Phase~2 Leave One Video Out folds}
+\label{tab:phase2-lovo}
+\begin{tabular}{|l|l|c|p{4.2cm}|c|}
+\hline
+\textbf{Fold} & \textbf{Test clip} & \textbf{n tr/te} & \textbf{Outcome} & \textbf{Brier} \\
+\hline
+F1 & day\_empty (all negative) & 38 / 26 & specificity only, no AUC & 0.0536 \\
+F2 & night (all negative) & 43 / 21 & specificity only, no AUC & 0.1422 \\
+F3 & day\_person (all positive) & 47 / 17 & degenerate: 0-positive train, no fit & --- \\
+FULL & all (descriptive) & 64 / 64 & apparent metrics only & 0.0878 \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{RESULT:} F1 and F2 test folds contain only negative samples. F1 achieved specificity of 1.0 (26/26 TN), whereas F2 produced 18 false positives and 3 true negatives at its fitted threshold. F3 could not be fitted because its training set contained zero positive samples. \textbf{EVIDENCE:} \epath{experiments/phase2\_calibration/calibration\_results.json}, \epath{calibration\_metrics.csv}. \textbf{INTERPRETATION:} Because all positive samples are concentrated in a single video, independent generalization cannot be tested under LOVO; the folds therefore expose a limitation of the label distribution. 
+
+
+\subsection{Full Set Descriptive Metrics}
+
+\textbf{RESULT:} The full set descriptive fit ($a=-2.0055$, $b=3.4353$, threshold 0.35) yields AUC $\approx$ 0.9962, F1 $\approx$ 0.919, precision $\approx$ 0.850, recall = 1.00, specificity $\approx$ 0.936, PR-AUC (average precision) $\approx$ 0.990 and Brier $\approx$ 0.088. The frozen risk baseline at 0.30 gives F1 = 0.850 and Brier = 0.064. 
+\textbf{EVIDENCE:} \epath{calibration\_metrics.csv}, \epath{coefficients.csv}, \epath{threshold\_grid.csv}. ROC-AUC and average precision were independently recomputed from \epath{predictions.csv} during figure generation and matched the evidence to four decimal places.
+\textbf{INTERPRETATION:} Within the labelled set, per second mean risk separates the 64 samples well and the fitted logistic model improves F1 over the frozen 0.30 threshold.
+\textbf{LIMITATION:} These metrics are apparent, descriptive and in-sample by construction because the training data are reused for evaluation.
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_phase2_roc_pr.png}
+\caption{Phase~2 full set apparent ROC and precision recall curves, recomputed from \epath{predictions.csv}}
+\label{fig:phase2-roc}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_phase2_reliability.png}
+\caption{Phase~2 reliability diagram for the full set descriptive fit ($n=64$)}
+\label{fig:phase2-rel}
+\end{figure}
+
+\section{Phase 3: Forensic Integrity}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Phase~3 forensic cases (470 frames; source \epath{data/thesis\_clips/motion\_only.mp4})}
+\label{tab:phase3}
+\begin{tabular}{|l|c|c|p{4.6cm}|c|}
+\hline
+\textbf{Case} & \textbf{Exp.} & \textbf{Verdict} & \textbf{Detail} & \textbf{Met} \\
+\hline
+original & PASS & PASS & 470/470 pass & Yes \\
+clean\_control & PASS & PASS & 470/470 pass & Yes \\
+recompressed\_vs\_original & FAIL & FAIL & 470/470 mismatch from ev\_00001.jpg & Yes \\
+recompressed\_own\_manifest & PASS & PASS & 470/470 pass & Yes \\
+tampered vs pristine & FAIL & FAIL & 1 missing, 4 hash, 416 chain & Yes \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{RESULT:} All five cases met their pre-registered expectations. Direct tamper localization achieved 5/5 detection (precision 1.0, recall 1.0), with zero false alarms in clean cases. 
+\textbf{EVIDENCE:} \epath{experiments/phase3\_forensics/cases.csv}, \epath{localization.csv}, \epath{custody.json}. \textbf{INTERPRETATION:} The hash chain provides exact byte level tamper evident integrity: it accepts untouched evidence, including a freshly generated manifest over recompressed content and detects byte level alterations . The recompression FAIL is a predicted consequence of exact byte hashing, not an experimental failure. \textbf{LIMITATION:} This demonstrates exact byte hash chain integrity behaviour only; it establishes no claim of legal admissibility, court-grade validity, certification, standards compliance or real world chain of custody sufficiency.
+
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=0.98\textwidth]{diagrams/rendered/forensic_chain.pdf}
+\end{center}
+\caption{Tamper evident hash chain structure}
+\label{fig:hashchain}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}[b]{0.49\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        height=3.4cm,
+        keepaspectratio,
+        trim=0 0 320 0,
+        clip
+    ]{fig_tamper_example.png}
+    \caption{Pristine evidence frame}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.49\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        height=3.4cm,
+        keepaspectratio,
+        trim=320 0 0 0,
+        clip
+    ]{fig_tamper_example.png}
+    \caption{Tampered copy with blackout box}
+\end{subfigure}
+\caption{Real Phase~3 evidence frames: (a) pristine
+\epath{ev\_00050.jpg}; (b) tampered copy with the blackout box at
+$(500,200,200,200)$ marked.}
+\label{fig:tamper-example}
+\end{figure}
+\section{Phase 4: Controlled Baseline Comparison}
+
+\subsection{Rate--Distortion Behaviour}
+
+\textbf{RESULT:} For the primary clip (motion\_only, 720p, 235 frames, libx265) under the common 300/600/1200/1800/2400/3600 kbps ladder, measured operating points (actual kbps) were: uniform 359/703/1384/2044/2695/3980 with PSNR 36.5/39.4/42.3/44.0/45.2/47.1 dB; ROI-QP 364/732/1402/2093/2755/4055 with PSNR 35.1/37.0/38.3/39.0/39.3/39.8 dB; foreground/background split 386/771/1518/2240/2956/4443 with PSNR staying roughly flat at 13.5--13.6 dB and the proposed adaptive ROI 363/729/1422/2094/2748/4048 with PSNR 35.7/38.0/39.7/40.5/41.1/41.7 dB. ROI-PSNR ranges were 31.5--43.7 dB for uniform, 31.9--44.1 dB for ROI-QP, 33.3--48.0 dB for the split method (its source restored ROI survives encoding while the frozen background collapses) and 31.9--44.1 dB for the proposed method; the proposed method exceeded uniform ROI-PSNR at every target, by +0.393/+0.616/+0.641/+0.645/+0.590/+0.481 dB. Background PSNR values were 38.4--48.2 dB, 36.3--39.5 dB, about 12.8 dB and 37.2--41.6 dB respectively.
+\textbf{EVIDENCE:} \epath{experiments/phase4\_sota\_v5\_common\_ladder\_20261024/runs.csv}.
+\textbf{INTERPRETATION:} At each nominal target the ROI based methods land at slightly higher actual bitrates than uniform (1.25--3.64\% for the proposed method) and trade global and background fidelity for ROI fidelity: the proposed method consistently delivers higher ROI-PSNR than uniform at the same nominal target, while giving up 0.8--5.4 dB of global PSNR. The foreground/background split has a near constant global PSNR of about 13.5 dB, which remains a negative result given its frozen frame-0 background assumption that is not suitable for the moving camera clip.
+\textbf{LIMITATION:} These conclusions are only valid for the tested configuration: a single main motion clip, CPU libx265 at medium preset and the background scale settings as specified.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{rd_psnr.png}
+\caption{Phase~4 global rate distortion curves (PSNR vs.\ actual bitrate, motion\_only, libx265).}
+\label{fig:rd-psnr}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{rd_roi.png}
+\caption{Phase~4 ROI rate distortion curves (ROI-PSNR vs.\ actual bitrate)}
+\label{fig:rd-roi}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{rd_bg.png}
+\caption{Phase~4 background rate distortion curves (BG-PSNR vs.\ actual bitrate)}
+\label{fig:rd-bg}
+\end{figure}
+
+\subsection{Matched Bitrate Comparison (Primary Result)}
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\caption{Phase~4 matched bitrate comparison (600 kbps target rows)}
+\label{tab:matched}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Method} & \textbf{Actual kbps} & \textbf{PSNR} & \textbf{ROI-PSNR} & \textbf{BG-PSNR} \\
+\hline
+A$\rightarrow$uniform & 703.1 & 39.43 & 34.73 & 41.23 \\
+B$\rightarrow$ROI-QP  & 731.9 & 36.99 & 35.34 & 37.75 \\
+C$\rightarrow$FG/BG split  & 771.1 & 13.57 & 37.24 & 12.77 \\
+D$\rightarrow$proposed  & 728.7 & 37.99 & 35.35 & 39.05 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_phase4_matched.png}
+\caption{Phase~4 matched bitrate ROI quality (600 kbps target rows)}
+\label{fig:matched}
+\end{figure}
+
+\textbf{RESULT:} At the matched 600 kbps target the proposed method achieved an ROI-PSNR of 35.35 dB at 728.7 kbps actual, versus 34.73 dB for uniform encoding at 703.1 kbps actual: a +0.62 dB ROI quality advantage at a 3.6\% higher actual rate. The same ordering holds at every tested target (gains of +0.393 to +0.645 dB). The advantage is paid for in full frame fidelity: at this target the proposed method gives up 1.45 dB of global PSNR and 2.18 dB of background PSNR relative to uniform. \textbf{EVIDENCE:} \epath{experiments/phase4\_sota\_v5\_common\_ladder\_20261024/matched\_bitrate.csv}, \epath{runs.csv}, Figure~\ref{fig:rd-roi}. \textbf{INTERPRETATION}: The current ROI construction offers a modest but consistent ROI quality advantage over uniform encoding on this sequence, obtained by deliberately degrading background fidelity. The advantage is small because the ROI covers 234 out of 235 frames of this moving camera clip, leaving little background content from which bitrate can be recovered; an earlier evaluation regime (v4), in which the restored ROI region was misaligned with the dilated metric region, understated ROI quality by up to 2.9 dB and was corrected before this final run. \textbf{LIMITATION:} The evaluation is limited to a single main clip; no claims are made about other scenes, codecs or different ROI constructions, and the ROI gain does not extend to global or background quality.
+
+\subsection{BD-Rate, Consistency and Control Clip}
+
+\textbf{RESULTS:} BD-rate is reported (reported=true; \epath{experiments/phase4\_sota\_v5\_common\_ladder\_20261024/bd\_diagnostics.json}, protocol v5) on the primary ROI-PSNR metric with global PSNR secondary. ROI-PSNR BD-rate vs uniform: proposed $-8.62\%$ (shared 31.90--43.66 dB, 11.76 dB overlap, 5/5 points of each curve inside, fit RMSE 0.0009/0.0025) and ROI-QP $-8.14\%$ (shared 31.93--43.66 dB, 11.73 dB overlap, 5/5 inside, RMSE 0.0009/0.0032); both fits are log2 rate cubics integrated strictly over the shared interval (interpolation only) and were independently reproduced from \texttt{runs.csv} by \texttt{evaluation/validate\_bd.py}. Negative BD-rate means the ROI construction needs proportionally fewer bits than uniform for equal ROI quality on this sequence. The global-PSNR BD-rate is withheld for both eligible methods: only 2 uniform points fall inside the shared global quality interval, below the 4-point validity gate, so no global BD-rate number is claimed. The foreground/background split comparison is N/A on the primary metric as well (only 3 of its points fall inside the shared interval) and is retained in tables and plots as a negative result.
+
+The final v5 run skipped the encoded output detector recount (\texttt{--skip-det}). In the preceding v4 run on identical detection caches the recount was 1.0 for all runs; because the same YOLO detector produced the boxes used to build the ROI and to perform the recount, that value is internal pipeline consistency rather than independent detection accuracy and is labelled as such.
+
+The no-ROI control clip (\texttt{day\_empty}, 777 frames) behaved as expected for the proposed method: with no ROI present it falls back to uniform behaviour and its operating points match uniform within 0.01 dB. ROI-QP, which applies its background scale unconditionally, degraded the control clip (e.g.\ 29.75 vs 33.99 dB global PSNR at the 1200 kbps target), and the frozen background split remained far below all other methods.
+
+\section{Comparison with Literature}
+
+The literature provides significant ROI based savings using its own protocols such as around 32\% against H.265 at equal quality for ROI-DVC \cite{Wu2024ROIDVC}, around 50.4\% with accuracy preserved for How2Compress \cite{Wu2025How2Compress}, around 49.75\% bpp at 36\,dB for foreground-background parallel compression \cite{Wu2020FGBG}, around 25.0-76.9\% bandwidth reduction for VaBUS \cite{Wang2023VaBUS} and around 74.63\% data for semantic aware offloading \cite{Kadukar2026Semantic}. These numbers were obtained with different scenes, codecs, ROI constructions, quality metrics and several use learned or GPU assisted machinery \cite{Wu2024ROIDVC,Zhao2025ASVC,Zhao2025TALC} unlike the CPU only heuristic tested here. The present result, a valid but modest $-8.62\%$ ROI-PSNR BD-rate on a deliberately unfavourable moving camera clip, obtained at the cost of lower full frame and background quality, does not contradict those studies; it bounds them, showing how small the ROI advantage becomes for moving camera content under same codec, shared cache, matched bitrate conditions. This matches the scene dependence seen for aerial ROI coding \cite{Meuel2018Aerial} and is consistent with the codec independent ROI view that background degrading constructions need to be adapted to scene statistics \cite{CodecIndependent2016}.
+
+\section{Limitations of the Evaluation}
+
+The evaluation is constrained by: a small calibration set with positives from one video; single class LOVO folds; hour fixing in Phase~1; a single primary motion clip in Phase~4; a limited tamper operation set with exact byte scope; CPU only execution; no independent detector ground truth in Phase~4 and a skipped encoded output recount in the final v5 run; the withheld global-PSNR BD-rate (insufficient curve overlap); FG/BG-split BD-rate N/A (insufficient points in the shared interval on the moving camera clip) and the documented deviation of dropped hysteresis in Phase 4 relative to the live system. Old exploratory claims (87.95\% BD-rate reduction, 83.15\%, greater than 95\% recall, 20.4 FPS, 217 kbps, 0.913 SSIM) and the superseded v4 locked run figures (ROI-PSNR of about 31.5 dB vs 34.7 dB at matched bitrate; +67.72\%/+73.39\% ROI-PSNR BD-rate), which predate the v5 correction aligning the restored ROI region with the dilated metric region, were traced to earlier experimental regimes and demoted: they are not reproducible under the final locked protocol and do not appear anywhere as headline results. All numbers in this chapter are from the referenced evidence file. Where old documents had conflicting values with the final CSV/JSON evidence, the final evidence was used.

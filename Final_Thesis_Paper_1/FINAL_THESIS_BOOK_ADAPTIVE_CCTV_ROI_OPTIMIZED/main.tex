@@ -1,0 +1,167 @@
+
+% main.tex — FINAL THESIS BOOK: Adaptive CCTV compression using dynamic ROI control.
+% Formatting follows the supervisor template (report, 12pt, A4, Times, 1.5
+% spacing, 1.2in/0.8in margins, centered uppercase chapter style with rule).
+% Font system: Times (template authority) for text; Computer Modern math;
+% serif (DejaVu Serif) inside generated figures; TikZ diagrams inherit Times.
+% Compile with your normal LaTeX/BibTeX workflow. TikZ diagrams are pre-rendered as vector PDFs to reduce compile time.
+\documentclass[12pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage{times}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\graphicspath{{figures/}}
+\usepackage{float}
+\usepackage{amsmath,amssymb}
+\usepackage{cite}
+\usepackage[plainpages=false,pdfpagelabels,hypertexnames=false]{hyperref}
+\usepackage{geometry}
+\usepackage{tocloft}
+\usepackage{titlesec}
+\usepackage{etoolbox}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage[none]{hyphenat}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage{tabularx}
+
+\setlength{\emergencystretch}{3em}
+\newcolumntype{M}[1]{>{\centering\arraybackslash}m{#1}}
+% Breakable monospace for long evidence paths (renders in Times roman to match body font)
+\newcommand{\epath}[1]{{\normalfont\url{#1}}}
+% Font unification: all typewriter/monospace renders in Times roman (body font)
+\renewcommand{\UrlFont}{\rmfamily}
+\renewcommand{\texttt}[1]{{\normalfont\textup{#1}}}
+% Allow URL line-breaks after underscores as well (long snake_case filenames)
+\renewcommand{\UrlBreaks}{\do\/\do\.\do\_\do\-\do\:\do\?\do\#\do\%}
+
+\geometry{
+    top=1in,
+    bottom=1in,
+    left=1.2in,
+    right=0.8in,
+    headheight=0pt,
+    headsep=0pt,
+    footskip=30pt
+}
+\onehalfspacing
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+% Discourage widowed/orphaned lines at page breaks (chapter-end pages)
+\widowpenalty=10000
+\clubpenalty=10000
+
+\titleformat{\chapter}[display]
+  {\centering\bfseries}
+  {\Huge CHAPTER \thechapter}
+  {0pt}
+  {\LARGE\MakeUppercase}
+  [\vspace{-10pt}\rule{\textwidth}{0.1pt}]
+\titlespacing*{\chapter}{0pt}{-25pt}{20pt}
+\setlength{\cftbeforetoctitleskip}{0pt}
+\setlength{\cftbeforelottitleskip}{0pt}
+\setlength{\cftbeforeloftitleskip}{0pt}
+
+\renewcommand{\contentsname}{TABLE OF CONTENTS}
+\makeatletter
+\renewcommand{\tableofcontents}{%
+    \clearpage
+    \thispagestyle{plain}
+    \vspace{1cm}
+    \@starttoc{toc}
+    \clearpage
+}
+\makeatother
+
+\begin{document}
+
+\pagenumbering{roman}
+
+\input{frontmatter/titlepage}
+\clearpage
+\input{frontmatter/declaration}
+\clearpage
+\input{frontmatter/approval}
+\clearpage
+\input{frontmatter/abstract}
+\clearpage
+\input{frontmatter/acknowledgement}
+\clearpage
+\input{frontmatter/abbreviations}
+\clearpage
+\tableofcontents
+\clearpage
+
+\renewcommand{\listtablename}{LIST OF TABLES}
+\renewcommand{\cftlottitlefont}{\hfill\Huge\bfseries}
+\renewcommand{\cftafterlottitle}{\hfill}
+\renewcommand{\listfigurename}{LIST OF FIGURES}
+\renewcommand{\cftloftitlefont}{\hfill\Huge\bfseries}
+\renewcommand{\cftafterloftitle}{\hfill}
+
+\listoftables
+\clearpage
+\listoffigures
+\clearpage
+
+\pagenumbering{arabic}
+
+\chapter{INTRODUCTION}
+\input{chapters/chapter1}
+
+\chapter{LITERATURE REVIEW}
+\input{chapters/chapter2}
+
+\chapter{METHODOLOGY}
+\input{chapters/chapter3}
+
+\chapter{SYSTEM DESIGN AND IMPLEMENTATION}
+\input{chapters/chapter4}
+
+\chapter{MODERN TOOLS AND TECHNOLOGIES}
+\input{chapters/chapter5}
+
+\chapter{SOCIETAL, HEALTH, SAFETY, LEGAL \texorpdfstring{\&}{AND} CULTURAL ASPECTS}
+\input{chapters/chapter6}
+
+\chapter{SOCIAL IMPACT}
+\input{chapters/chapter7}
+
+\chapter{ETHICAL CONSIDERATIONS}
+\input{chapters/chapter8}
+
+\chapter{PROJECT \texorpdfstring{\&}{AND} TIME MANAGEMENT}
+\input{chapters/chapter9}
+
+\chapter{RESULTS AND DISCUSSION}
+\input{chapters/chapter10}
+
+\chapter{CONCLUSION AND FUTURE WORKS}
+\input{chapters/chapter11}
+
+\clearpage
+\nocite{*}
+\addcontentsline{toc}{chapter}{REFERENCE}
+\renewcommand{\bibname}{REFERENCE}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\appendix
+\input{appendices/appendixA}
+
+% ------------------------------------------------------------
+% AI Detection Check
+% ------------------------------------------------------------
+\clearpage
+\input{frontmatter/ai_detection_check}
+
+% ------------------------------------------------------------
+% Plagiarism Check
+% ------------------------------------------------------------
+\clearpage
+\input{frontmatter/plagiarism_check}
+
+\end{document}
+

@@ -1,0 +1,42 @@
+\section{System Performance, Sustainability and Societal Impact}
+
+
+\subsection{Model Performance Evaluation}
+
+\begin{table}[H]
+\centering
+\caption{Summary of measured performance (all values traceable to Chapters~3 and 10 evidence)}
+\label{tab:performance_metrics}
+\small
+\begin{tabular}{|p{4.0cm}|p{3.0cm}|p{6.0cm}|}
+\hline
+\textbf{Metric} & \textbf{Value} & \textbf{Interpretation} \\
+\hline
+Phase~2 full descriptive AUC & 0.9962 & In-sample separability only, not generalization \\
+Phase~2 full descriptive F1 & 0.919 & Apparent (all positives from one video) \\
+Phase~3 localization recall / precision & 1.0 / 1.0 & 5/5 direct tampers, exact-byte scope \\
+Phase~4 matched ROI-PSNR (proposed) & 31.5 dB at 710.2 kbps & Matched 600-kbps targets on \texttt{motion\_only}; uniform reference: 34.7 dB at 839.7 kbps \\
+Phase~4 BD-rate & ROI: +73.39\% (B) / +67.72\% (D) & Valid, interpolation only (9.2--9.8 dB ROI overlap); global: +116.27\% / +87.14\%; split: N/A \\
+Phase~4 detector consistency & 1.0 & Internal consistency, not accuracy \\
+\hline
+\end{tabular}
+\end{table}
+
+
+
+
+
+
+
+\subsection{Sustainability}
+
+CPU only operation, open source tooling and reduced bitrate operation all favour lower energy and hardware cost relative to GPU dependent learned codecs \cite{Wu2024ROIDVC,Zhao2025ASVC}. No energy measurement is claimed: power figures would require RAPL/instrumented metering that was not performed and and wall clock runtime (about 3.0 hours or 10,812 s for Phase 4) is reported as runtime, not as energy or FPS.
+
+\subsection{Broader Societal Impact}
+
+Positive Impact: A reproducible, low cost prototype with honest evaluation that other student and practitioner teams can build on.
+
+
+Negative Impact: Any compression system that degrades background regions risks discarding exculpatory or contextual detail.
+
+ROI based evidence handling must therefore be paired with retention policies and the integrity mechanisms of Chapter~4, whose limits are stated plainly.

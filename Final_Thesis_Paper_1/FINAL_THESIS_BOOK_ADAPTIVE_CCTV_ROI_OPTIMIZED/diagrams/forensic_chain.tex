@@ -1,0 +1,41 @@
+% diagrams/forensic_chain.tex — Tamper-evident hash-chain structure.
+% Verified against evaluation/forensic_chain.py: per-file SHA-256 digests with
+% backward links from a GENESIS anchor over sorted evidence + sidecar files.
+% Context-based layout: chain row (positioned left-to-right with fixed gaps)
+% plus manifest / verification / tamper semantics below.
+\begin{center}
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  file/.style={rectangle, draw, thick, rounded corners, fill=white,
+    text width=2.2cm, minimum height=1.2cm, align=center, inner sep=4pt},
+  ctx/.style={rectangle, draw, thick, rounded corners, fill=gray!8,
+    text width=2.9cm, minimum height=2.1cm, align=center, inner sep=5pt, font=\scriptsize},
+  arrow/.style={->, >=stealth, thick},
+  darr/.style={->, >=stealth, thick, dashed, draw=gray!70},
+  lbl/.style={font=\scriptsize, fill=white, inner sep=2pt}
+]
+% --- chain row: anchored left-to-right with guaranteed 0.55cm gaps ---
+\node[file, fill=gray!15] (g) at (0,0) {GENESIS anchor};
+\node[file, right=1.2cm of g] (f1) {ev\_00001.jpg\\{\scriptsize + sidecar JSON}};
+\node[file, right=1.2cm of f1] (f2) {ev\_00002.jpg\\{\scriptsize + sidecar JSON}};
+\node[file, right=1.2cm of f2] (f3) {$\cdots$ ev\_00470\\{\scriptsize + sidecar JSON}};
+\draw[arrow] (g) -- node[lbl, above, yshift=3pt] {SHA-256} node[lbl, below, yshift=-3pt] {\scriptsize prev-link} (f1);
+\draw[arrow] (f1) -- node[lbl, above, yshift=3pt] {SHA-256} node[lbl, below, yshift=-3pt] {\scriptsize prev-link} (f2);
+\draw[arrow] (f2) -- node[lbl, above, yshift=3pt] {SHA-256} node[lbl, below, yshift=-3pt] {\scriptsize prev-link} (f3);
+
+% --- context row ---
+\node[ctx, below=1.15cm of f1] (entry) {\textbf{Manifest entry}\\[2pt]
+  file name\\{\scriptsize SHA-256(file)}\\[2pt]
+  prev-link\\{\scriptsize SHA-256(prev entry)}};
+\node[ctx, below=1.15cm of f2] (ver) {\textbf{Verification (verify\_all)}\\[2pt]
+  recompute digests\\+ chain links\\{\scriptsize exhaustive, reports}\\{\scriptsize first failure}};
+\node[ctx, fill=red!6, below=1.15cm of f3] (tamp) {\textbf{Tamper effect}\\[2pt]
+  deletion / pixel edit\\/ sidecar edit\\{\scriptsize breaks own link}\\{\scriptsize + every downstream link}};
+
+\draw[darr] (f1.south) -- (entry.north);
+\draw[darr] (f2.south) -- (ver.north);
+\draw[darr] (f3.south) -- (tamp.north);
+\end{tikzpicture}%
+}
+\end{center}

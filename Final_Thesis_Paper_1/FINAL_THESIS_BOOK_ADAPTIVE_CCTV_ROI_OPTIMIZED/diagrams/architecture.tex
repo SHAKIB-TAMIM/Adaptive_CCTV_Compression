@@ -1,0 +1,66 @@
+% diagrams/architecture.tex — Overall three-tier system architecture.
+% Verified against: edge-node/capture_stream.py + detector.py (edge path),
+% server/server.js (UDP ingest, Socket.IO namespaces, endpoints),
+% dashboard/src/app/{live,metrics,playback,grid} (views).
+% Tier headings are left-aligned above their boxes so the central
+% vertical arrows (x=0) never touch any heading text.
+\begin{center}
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\small,
+  tier/.style={rectangle, draw, thick, rounded corners, fill=gray!8},
+  comp/.style={rectangle, draw, fill=white, text width=2.5cm,
+    minimum height=1.05cm, align=center, font=\footnotesize, inner sep=3pt},
+  netbar/.style={rectangle, draw, thick, fill=gray!15, text width=12.4cm,
+    minimum height=0.62cm, align=center, font=\footnotesize, inner sep=3pt},
+  arrow/.style={->, >=stealth, thick},
+  tierlabel/.style={font=\bfseries\footnotesize, anchor=south west, fill=white, inner sep=2pt}
+]
+% ---- Tier 1: Edge Node (box spans y=-2.0 .. +2.0) ----
+\node[tier, minimum width=13.2cm, minimum height=4.0cm] (edge) at (0,0) {};
+\node[tierlabel] (t1l) at (-6.55,2.10) {TIER 1 --- EDGE NODE (Python, edge-node/)};
+\node[comp] (cap) at (-4.95,0.85) {Frame capture\\{\scriptsize camera manager}};
+\node[comp] (det) at (-1.65,0.85) {YOLOv8n detection\\{\scriptsize conf $\approx$ 0.30}};
+\node[comp] (roi) at (1.65,0.85) {ROI merge + TTL\\{\scriptsize IoU 0.30, 30 fr}};
+\node[comp] (risk) at (4.95,0.85) {Risk + states\\{\scriptsize 0.30 / 0.65 / 0.50}};
+\node[comp] (alloc) at (-4.95,-0.85) {ROI allocation\\{\scriptsize Lagrangian-inspired}};
+\node[comp] (enc) at (-1.65,-0.85) {FFmpeg encode\\{\scriptsize libx265, GOP 60}};
+\node[comp] (buf) at (1.65,-0.85) {Event buffer\\{\scriptsize 15\,s pre / 10\,s post}};
+\node[comp] (priv) at (4.95,-0.85) {Privacy modes\\{\scriptsize blur / mask}};
+\draw[arrow] (cap) -- (det);
+\draw[arrow] (det) -- (roi);
+\draw[arrow] (roi) -- (risk);
+\draw[arrow] (risk) -- (priv);
+\draw[arrow] (alloc) -- (enc);
+\draw[arrow] (enc) -- (buf);
+\draw[arrow] (buf) -- (priv);
+
+% ---- Network bar (spans y=-3.21 .. -2.59) ----
+\node[netbar] (net) at (0,-2.90)
+  {Network: UDP per camera \quad\textbar\quad Socket.IO /stream, /view namespaces};
+
+% ---- Tier 2: Central Server (box spans y=-7.10 .. -4.00) ----
+\node[tier, minimum width=13.2cm, minimum height=3.10cm] (srv) at (0,-5.55) {};
+\node[tierlabel] (t2l) at (-6.55,-3.90) {TIER 2 --- CENTRAL SERVER (Node.js, server/server.js)};
+\node[comp] (ing) at (-4.95,-4.95) {Stream ingest\\{\scriptsize UDP + Socket.IO}};
+\node[comp] (met) at (-1.65,-4.95) {Metrics (3\,s)\\{\scriptsize auto bandwidth}};
+\node[comp] (heat) at (1.65,-4.95) {Heatmaps\\{\scriptsize 300\,s decay}};
+\node[comp] (rec) at (4.95,-4.95) {Recordings\\{\scriptsize 7-day rotation}};
+\node[comp] (evt) at (-3.30,-6.25) {Events + motion};
+\node[comp] (pb) at (0,-6.25) {Playback + reconstruct};
+\node[comp] (foren) at (3.30,-6.25) {Forensic verify\\{\scriptsize SHA-256 chain}};
+
+% ---- Tier 3: Dashboard (box spans y=-9.15 .. -7.75) ----
+\node[tier, minimum width=13.2cm, minimum height=1.40cm] (dash) at (0,-8.45) {};
+\node[tierlabel] (t3l) at (-6.55,-7.65) {TIER 3 --- DASHBOARD (Next.js, dashboard/src/app/)};
+\node[comp] (live) at (-4.95,-8.45) {live/};
+\node[comp] (metrics) at (-1.65,-8.45) {metrics/};
+\node[comp] (play) at (1.65,-8.45) {playback/};
+\node[comp] (grid) at (4.95,-8.45) {grid/};
+
+\draw[arrow] ([xshift=5.5cm]edge.south) -- ([xshift=5.5cm]net.north);
+\draw[arrow] ([xshift=5.5cm]net.south) -- ([xshift=5.5cm]srv.north);
+\draw[arrow] ([xshift=5.5cm]srv.south) -- ([xshift=5.5cm]dash.north);
+\end{tikzpicture}%
+}
+\end{center}

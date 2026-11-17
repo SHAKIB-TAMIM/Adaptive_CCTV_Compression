@@ -1,0 +1,120 @@
+\chapter{APPENDIX A: SUPPLEMENTARY EVIDENCE}
+
+\section{Parameter Reference}
+
+All evaluated parameters are listed in Table~\ref{tab:params} (Chapter~4). Deployment presets are listed in Table~\ref{tab:profiles} (Chapter~4). The full risk score definition is given in Equation~\ref{eq:risk} (Chapter~3).
+
+
+\section{Evidence Matrix}
+
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.15}
+
+\begin{longtable}{@{}
+>{\raggedright\arraybackslash}p{0.31\textwidth}
+>{\raggedright\arraybackslash}p{0.14\textwidth}
+>{\raggedright\arraybackslash}p{0.51\textwidth}
+@{}}
+
+\textbf{Result} & \textbf{Experiment} & \textbf{Evidence file} \\
+
+Phase~1 CDnet risks/agreement
+& Phase~1
+& \epath{phase1\_public/cdnet\_scene\_results.csv} \\
+
+Phase~1 UCF risks/rates
+& Phase~1
+& \epath{phase1\_public/ucf\_video\_results.csv} \\
+
+514 inferences, 0 skipped/failed
+& Phase~1
+& \epath{phase1\_public/provenance.json} \\
+
+LOVO folds, coefficients
+& Phase~2
+& \epath{phase2\_calibration/calibration\_results.json} \\
+
+AUC 0.9962, F1 0.919 (descriptive)
+& Phase~2
+& \epath{phase2\_calibration/calibration\_metrics.csv} \\
+
+ROC/PR and reliability plots
+& Phase~2
+& \texttt{predictions.csv} $\rightarrow$ \texttt{fig\_phase2} \\
+
+Forensic cases and localization
+& Phase~3
+& \epath{phase3\_forensics/cases.csv}, \epath{phase3\_forensics/localization.csv} \\
+
+Phase~4 RD points (all methods)
+& Phase~4
+& \epath{phase4\_sota\_v5\_common\_ladder\_20261024/runs.csv} \\
+
+Matched-bitrate table
+& Phase~4
+& \epath{phase4\_sota\_v5\_common\_ladder\_20261024/matched\_bitrate.csv} \\
+
+BD-rate ROI $-8.14\%$ (ROI-QP) / $-8.62\%$ (proposed); global withheld (insufficient overlap); split N/A
+& Phase~4
+& \epath{phase4\_sota\_v5\_common\_ladder\_20261024/bd\_diagnostics.json}; \texttt{validate\_bd.py} \\
+
+Fairness lock and runtime 11793.7 s
+& Phase~4
+& \epath{phase4\_sota\_v5\_common\_ladder\_20261024/provenance.json} \\
+
+ROI overlay boxes
+& Phase~4
+& \epath{phase4\_sota\_v5\_common\_ladder\_20261024/cache\_motion\_only.json} \\
+
+\end{longtable}
+
+
+\section{Reference Citation Matrix}
+
+All 45 references are cited in Chapter~2 by theme: standards and early surveillance compression; classical and heuristic ROI; object-aware and foreground/background methods; edge cloud analytics; recognition aware and adaptive allocation including VCM; learned and recent adaptive coding; forensic chain of evidence and anomaly detection context. Method chapters cite the directly supporting works (ROI practice in Chapters~3-4; forensic framing in Chapters~4 and 8; literature comparison figures in Chapter~10; future work directions in Chapters~9 and 11). No reference is cited for a result it did not report; literature figures (e.g.\ $32\%$, $50.4\%$, $49.75\%$, $25.0$-$76.9\%$, $74.63\%$) are attributed strictly as author reported results under their respective protocols.
+
+\section{Visual Insertion Checklist}
+
+\begin{longtable}{@{}l p{3.6cm} l p{4.4cm}@{}}
+\textbf{No.} & \textbf{Title} & \textbf{Location} & \textbf{Status / action} \\
+Fig.~4.1 & Overall architecture (TikZ) & Ch.~4 & READY - none \\
+Fig.~4.2 & Execution flowchart (TikZ) & Ch.~4 & READY - none \\
+Fig.~4.3 & Risk-state machine (TikZ) & Ch.~4 & READY - none \\
+Fig.~4.4 & Live NORMAL/CRITICAL states & Ch.~4 & READY - \epath{paper\_normal\_state.png}, \epath{paper\_critical\_state.png} \\
+Fig.~4.5 & ROI sub-pipeline (TikZ) & Ch.~4 & READY - none \\
+Fig.~4.6 & ROI overlay (real cache) & Ch.~4 & READY - none \\
+Fig.~4.7 & Compression compare (real) & Ch.~4 & READY - none \\
+Fig.~4.8 & Privacy modes (live) & Ch.~4 & READY - \epath{paper\_privacy\_blur/facemask/ethical.png} \\
+Fig.~4.9 & Data preview strip & Ch.~4 & READY - \epath{paper\_data\_preview.png} \\
+Fig.~4.10 & Incident preserver panel & Ch.~4 & READY - \epath{paper\_incident\_preserver.png} \\
+Fig.~10.1 & Phase~1 overview & Ch.~10 & READY - none \\
+Fig.~10.2 & Phase~2 ROC/PR & Ch.~10 & READY - none \\
+Fig.~10.3 & Phase~2 reliability & Ch.~10 & READY - none \\
+Fig.~10.4 & Hash chain (TikZ) & Ch.~10 & READY - none \\
+Fig.~10.5 & Tamper example (real) & Ch.~10 & READY - none \\
+Fig.~10.6--10.8 & Phase~4 RD curves & Ch.~10 & READY - none \\
+Fig.~10.9 & Matched-bitrate chart & Ch.~10 & READY - none \\
+Fig.~4.11 & Live monitoring dashboard & Ch.~4 & READY - \epath{paper\_dashboard\_live.png} \\
+Fig.~4.12 & User control interface & Ch.~4 & READY - \epath{paper\_controls\_primary/extra.png} \\
+Fig.~4.13 & Bandwidth and incidents & Ch.~4 & READY - \epath{paper\_bandwidth.png}, \epath{paper\_incidents.png} \\
+Fig.~4.14 & Activity heatmap & Ch.~4 & READY - \epath{paper\_heatmap.png} \\
+Fig.~4.15 & Audio pipeline panels & Ch.~4 & READY - \epath{paper\_audio\_monitor/tracking.png}\\
+Fig.~4.16 & Multi camera grid & Ch.~4 & READY - \epath{paper\_multicam.png} \\
+Fig.~4.17 & Recording playback & Ch.~4 & READY - \epath{paper\_playback.png} \\
+Fig.~4.18 & Auto/Manual settings & Ch.~4 & READY - \epath{paper\_auto\_manual.png}\\
+Fig.~4.19 & Camera integration & Ch.~4 & READY - \epath{paper\_camera\_integration.png}  \\
+Fig.~9.1 & Gantt chart & Ch.~9 & Template illustration; replace if required \\
+Tabs.~4.1-4.3, 7.1 & All result tables & inline & READY - evidence values \\
+\end{longtable}
+
+\section{Claim Audit}
+
+\begin{itemize}
+\item Before final submission, verify the student’s name, identification number, supervisor and examiner details, degree statement on the title page, declaration page and approval page against the official departmental records.
+
+\item Figures~4.11-4.17 show screenshots of dashboards obtained from \epath{outputs/}. They are only used as an illustration of the implementation, not as evaluation results based on metrics. Figures 4.18 (Auto/Manual settings) and 4.19 (camera integration) are placeholders and will be replaced with screenshots supplied by the author before final printing, as described in Chapter 4. The Gantt chart shown in \epath{diagrams/rendered/gantt.png} is taken over from the project template. If asked by the department, replace with the actual project timeline.
+
+\item Before final submission, spot check the bibliographic information for all 45 references against the corresponding publisher or official source records, including the supplied DOI and URL entries.
+
+\item There are no open numerical claims for verification, other than the presentation related items identified above. The numbers reported in the thesis can be traced back to the evidence matrix. Figures in Chapters 4 and 10 that are so identified are implementation illustrations only, and are not intended to convey any bandwidth, quality, detection or compliance results.
+\end{itemize}

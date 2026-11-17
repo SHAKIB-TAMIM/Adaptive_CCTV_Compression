@@ -1,0 +1,409 @@
+\section{System Overview}
+
+The system follows an edge cloud style architecture with three tiers: the Edge Node, the Central Server and the Next.js dashboard, as shown in Figure~\ref{fig:architecture}. The Edge Node performs capture, detection, ROI generation, risk assessment, adaptive encoding and event buffering. The Central Server ingests streams from multiple cameras, maintains metrics and heatmaps, manages recordings and playback and serves the dashboard. The dashboard provides live viewing, metric visualization, forensic playback and privacy controls. This decomposition keeps bandwidth intensive pixel processing at the edge while centralizing state, storage and user interaction, consistent with established edge cloud surveillance designs \cite{Chen2019DIVS,Elgamal2020SIEVE,Nan2023Collaborative}. The end-to-end execution sequence is shown in Figure~\ref{fig:workflow}.
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=0.96\textwidth]{diagrams/rendered/architecture.pdf}
+\end{center}
+\caption{Three tier architecture of the proposed adaptive CCTV compression system: edge side detection and adaptive encoding, central stream processing and dashboard based monitoring.}
+\label{fig:architecture}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=0.92\textwidth]{diagrams/rendered/workflow.pdf}
+\end{center}
+\caption{End-to-end execution flowchart of the implemented pipeline, from frame capture through detection, ROI construction, risk assessment, adaptive encoding, event buffering, transmission and server-side processing.}
+\label{fig:workflow}
+\end{figure}
+
+\section{Edge Node Architecture}
+
+The Edge Node is a Python service built around \epath{edge-node/capture_stream.py} with detection abstracted in \epath{edge-node/detector.py}. Its internal data flow is: camera frame $\rightarrow$ optional CLAHE enhancement $\rightarrow$ YOLOv8n inference (every third frame) $\rightarrow$ ROI merge with 30-frame TTL $\rightarrow$ motion/scene estimation $\rightarrow$ risk scoring (Equation~\ref{eq:risk}) $\rightarrow$ state machine with hysteresis $\rightarrow$ allocation (heuristic path via state compression table or optimizer path via \texttt{RateAllocator}) $\rightarrow$ FFmpeg encoding with per state GOP, resolution, and bitrate $\rightarrow$ UDP/Socket.IO transmission plus local event-buffer dumps. The ROI generation sub pipeline is summarized in Figure~\ref{fig:roi-pipeline}. The Edge Node architecture also incorporates supporting components for camera management, PTZ control, ReID based tracking, audio monitoring and YAMNet based audio classification. These components provide additional capabilities for camera control, object tracking and audio aware scene analysis within the overall edge processing architecture.
+
+\section{Risk State Machine}
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=0.94\textwidth]{diagrams/rendered/risk_states.pdf}
+\end{center}
+\caption{Risk state machine with hysteresis (entry 0.30/0.65, CRITICAL exit 0.50). CRITICAL additionally triggers 15\,s pre-event and 10\,s post-event buffering with forensic manifests.}
+\label{fig:state-machine}
+\end{figure}
+
+The state machine uses hysteresis (CRITICAL exit at 0.50 versus entry at 0.65) to prevent oscillation at boundaries, with an 8 frame smoothing hysteresis in the live path. State transitions reconfigure GOP length, resolution, compression strength and frame rate and CRITICAL additionally opens an event record with server notification.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_normal_state.png}\\
+\small (a) NORMAL state (risk 0.08, 640$\times$480, GOP 120)
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_critical_state.png}\\
+\small (b) CRITICAL state (risk 1.00, 1920$\times$1080, GOP 10)
+\end{minipage}
+\caption{Live risk state illustration from the running edge dashboard path: (a) NORMAL with no HIGH priority ROI and full background compression; (b) CRITICAL with HIGH priority person ROIs triggering full resolution preservation and incident buffering. Implementation illustration only; no metric claim.}
+\label{fig:state-live}
+\end{figure}
+
+\section{Central Server Architecture}
+
+The Central Server (\epath{server/server.js}) is an Express/Socket.IO application that accepts UDP streams per camera (UDP4 datagram sockets, one per configured port) and browser connections in the \epath{/stream} (edge ingest) and \epath{/view} (dashboard) namespaces. It computes stream metrics every 3000\,ms with automatic bandwidth adaptation (background quality/scale/floor adjusted when measured throughput exceeds twice the 128\,kbps threshold), maintains heatmaps with 300 second decay capped at 10000 points weighted by ROI priority, and exposes REST/Socket endpoints for events, motion, heatmaps, cameras, recordings, playback, reconstruction and 15 second sample requests with real PSNR/SSIM computation. Recordings are retained on a 7 day hourly rotation. Adaptive streaming rules with exponential moving averaging (factor 0.3), 5 second cooldown and user override locking are implemented but disabled by default.
+
+\section{Dashboard Architecture}
+
+The dashboard is a Next.js application with \epath{live/}, \epath{metrics/}, \epath{playback/} and \epath{grid/} views plus shared components, configuration and library layers. It renders live streams, metric time series (recharts line charts fed from the server \epath{/metrics} endpoint), forensic playback with manifest status (\texttt{RecordingPlayback} component) and multi camera grids and exposes privacy mode controls. 
+
+\section{Configuration Profiles}
+
+Four YAML deployment profiles parameterize the system: \texttt{balanced} (1280$\times$720, 10/20\,fps, hevc\_nvenc p4, 800\,kbps, confidence 0.5), \texttt{high\_quality} (1920$\times$1080, 24/30\,fps, 2000\,kbps, confidence 0.6), \texttt{ultra\_low\_bandwidth} (640$\times$480, 5/10\,fps, 200\,kbps, confidence 0.4) and \texttt{privacy\_mode} (1280$\times$720, 5/15\,fps, 500\,kbps with background blur, face masking and ethical frame dropping). Evaluation phases used their own frozen parameters (confidence 0.30, documented per phase) rather than these deployment presets and the two regimes are not mixed in any reported number.
+
+\begin{table}[H]
+\centering
+\caption{Deployment configuration profiles}
+\label{tab:profiles}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Profile} & \textbf{Resolution} & \textbf{Bitrate} & \textbf{Conf.} & \textbf{Privacy} \\
+\hline
+balanced & 1280$\times$720 & 800\,kbps & 0.5 & blur 51 \\
+high\_quality & 1920$\times$1080 & 2000\,kbps & 0.6 & off \\
+ultra\_low\_bandwidth & 640$\times$480 & 200\,kbps & 0.4 & blur 99 \\
+privacy\_mode & 1280$\times$720 & 500\,kbps & 0.5 & blur 99 + mask + ethical drop \\
+\hline
+\end{tabular}
+\end{table}
+
+\section{Edge Node Implementation}
+
+The edge implementation centers on two main things. \epath{edge-node/detector.py} provides a pluggable detector registry (\texttt{yolo}, \texttt{mock}) with \texttt{YoloDetector} wrapping the YOLOv8n weights and a class to priority map (person HIGH; vehicle classes $\{2,3,5,6,7\}$ MEDIUM; remainder LOW). \epath{edge-node/capture_stream.py} implements the \texttt{AdaptiveRateAllocator}, the \texttt{CodecManager} (GOP and resolution ladders), the \texttt{reconstruct} path (ethical black frames when no ROI exists under ethical mode; background blur with kernel (99,99); background down or up scaling; 0.7$\times$ medium region recompression; face blurring for HIGH regions under masking), ROI merging (IoU 0.30, smoothing 0.4, TTL refresh), the risk score of Equation~\ref{eq:risk}, the hysteresis state machine and the preview path (JPEG quality 82, heatmap refresh every 5 frames with 15-frame persistence, motion estimation cadence \texttt{DETECT\_EVERY\_N} = 3). Adaptive frame rate reduction (halving down to a floor of 5\,fps when NORMAL with no ROI) and the confidence split (0.20 in low light, else 0.30) are implemented as described.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_privacy_blur.png}\\
+\small (a) Privacy Blur
+\end{minipage}\hfill
+\begin{minipage}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_privacy_facemask.png}\\
+\small (b) Face Masking
+\end{minipage}\hfill
+\begin{minipage}{0.32\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_privacy_ethical.png}\\
+\small (c) Ethical background
+\end{minipage}
+\caption{Privacy operation modes from the live \texttt{reconstruct} path: (a) heavy Gaussian background blur preserving ROI clarity; (b) face region obfuscation preserving vehicle/scene context; (c) ethical black frame when no ROI exists under ethical mode.}
+\label{fig:privacy-modes}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{center}
+\includegraphics[width=0.96\textwidth]{diagrams/rendered/roi_pipeline.pdf}
+\end{center}
+\caption{ROI generation sub pipeline: YOLOv8n boxes are mapped to priorities, merged across frames with TTL persistence, dilated and passed to the allocator.}
+\label{fig:roi-pipeline}
+\end{figure}
+
+
+ROI construction from live decorator output:
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}[b]{0.47\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        height=3.15cm,
+        keepaspectratio,
+        trim=0 0 328 0,
+        clip
+    ]{fig_roi_overlay.png}
+    \caption{Source frame}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.47\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        height=3.15cm,
+        keepaspectratio,
+        trim=310 0 0 0,
+        clip
+    ]{fig_roi_overlay.png}
+    \caption{YOLOv8n box and 8-pixel dilation}
+\end{subfigure}
+
+\caption{ROI construction from live decorator output on frame 100 of
+\epath{motion_only.mp4}. The right panel shows the actual YOLOv8n
+detection (class 2, vehicle, MEDIUM priority) and the 8 pixel dilation
+used to construct the ROI mask.}
+\label{fig:roi-overlay}
+\end{figure}
+
+\section{Compression and Allocation Implementation}
+
+Two allocation paths exist. The heuristic path applies the state compression table (NORMAL: no override; ALERT: 0.75 scale / quality 45/95; CRITICAL: 1.0 scale / quality 88/100). The optimizer path calls \epath{evaluation/rate_allocator.py},RateAllocator with priority weights 1.0/0.4/0.1, complexity aware background quality, track boosted importance ($\times$1.3), per ROI clamping and the 50 iteration $\lambda$ bisection described in Chapter~3. FFmpeg invocation uses fast presets for libx265/libx264, p1 for NVENC, preset 8 with CRF 35 for SVT-AV1 and cpu-used 8 for VP9, with bitrate, 1.5$\times$ maxrate, 2$\times$ bufsize, and GOP derived keyframe intervals.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_data_preview.png}
+\caption{Compression pipeline data preview strip from the live dashboard (incoming preview kbps, compressed H.265 kbps, net bandwidth saved, risk score, GOP size, resolution).}
+\label{fig:data-preview}
+\end{figure}
+
+Matched bitrate comparision(600 kbps target, libx265):
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}[b]{0.47\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        trim=0 0 320 0,
+        clip
+    ]{fig_compression_compare.png}
+    \caption{Method A: uniform}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.47\textwidth}
+    \centering
+    \includegraphics[
+        width=\textwidth,
+        trim=320 0 0 0,
+        clip
+    ]{fig_compression_compare.png}
+    \caption{Method D: proposed}
+\end{subfigure}
+
+\caption{Matched bitrate comparison at the 600~kbps target using
+libx265: (a) Method A with uniform allocation at 839.7~kbps;
+(b) Method D, the proposed method, at 710.2~kbps.}
+\label{fig:compression-compare}
+\end{figure}
+
+\section{Event Buffering and Forensic Implementation}
+
+In a NORMAL$\rightarrow$ALERT$\rightarrow$CRITICAL escalation, the edge node generates a event timestamp record and flushes the previous 15 second pre-event buffer, consisting of video frames and related metadata, to persistent storage. The event is then sent to the server with \texttt{POST /event}. The edge node continues to record for a 10 second post event window. After the post-event window has passed, \epath{forensic_chainwrite_manifest} generates an integrity manifest for the collected event data.
+
+
+Each file listed in the manifest has a SHA-256 digest that forms a backward hash chain of links starting with a \texttt{GENESIS} anchor. This creates a tamper evident framework that allows modification or deletion of stored data to be detected on later verification. This includes a \texttt{verify\_all} procedure that checks the integrity of the entire event record, reporting missing data, direct hash mismatches and downstream chain breaks, as well as the location of the first identified failure. The verification procedure examines all available records and does not stop at the first error, so that the extent and location of any possible tampering can be accurately determined.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_incident_preserver.png}
+\caption{Incident preserver status panel from the dashboard: rolling 15 second pre-event buffer (active) and 10 second post-event recorder (trigger on demand).}
+\label{fig:incident-preserver}
+\end{figure}
+
+\section{Server and Dashboard Implementation}
+
+The server implementation follows the architecture described above: UDP ingest, 3 second metric cadence, threshold triggered bandwidth adaptation, decaying heatmaps and the endpoint set for events, motion, cameras, recordings, playback, reconstruction and sample requests. The four views are implemented on the dashboard with common component and library layers. Both tiers were exercised during development. Systematic quantitative evaluation of \epath{server/dashboard } performance (latency, throughput, concurrent users) was not performed and is recorded as not available in the current evidence rather than estimated.
+
+
+
+\section{Algorithm Summary}
+
+\begin{table}[H]
+\centering
+\caption{Key implementation parameters}
+\label{tab:params}
+\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.0}
+\begin{tabular}{|p{3.4cm}|p{8.6cm}|}
+\hline
+\textbf{Parameter} & \textbf{Value} \\
+\hline
+Detector & YOLOv8n (Ultralytics), confidence $\approx 0.30$ in evaluation \\
+ROI policy & Person HIGH / vehicle MEDIUM / other LOW \\
+ROI merge & IoU 0.30, smoothing 0.4, TTL $\approx 30$ frames \\
+Phase~4 dilation & 8 px, shared box cache, union masks \\
+Risk thresholds & 0.30 ALERT / 0.65 CRITICAL / 0.50 CRITICAL-exit \\
+Event buffer & 15\,s pre-event / 10\,s post-event \\
+GOP / keyint (Phase~4) & 60 / 30, libx265 medium \\
+Bitrate targets (Phase~4) &
+A: 150/200/250/300/450/600/800/1200/2400; \newline
+B/D: 300/600/1200/1800/2400/3600; \newline
+C: 300/600/1200/2400 \\
+Codec fairness & Same source, resolution, frames, GOP, and codec \\
+Hardware & CPU only (i3-6006U, 4 logical CPUs, no GPU) \\
+\hline
+\end{tabular}
+\end{table}
+
+
+
+
+
+\section{Web Application Overview}
+
+The web application tier consists of a central server implemented using Node.js, Express, and Socket.IO, together with a Next.js based dashboard. The server manages communication between the edge nodes and the dashboard, while the dashboard provides an interface for monitoring and interacting with the system. The implemented functionality includes live multi camera viewing, metric visualization, forensic playback with manifest verification status, heatmap visualization, recording management, privacy mode controls, user control sliders and camera integration.
+
+The dashboard interfaces and system functions are illustrated using screenshots captured from the running application stack, with the corresponding figures. These figures demonstrate the implemented user interface and operational workflow of the web application tier. The dashboard figures are used to demonstrate system functionality rather than to report independent performance measurements for the server or dashboard.
+
+
+\section{Central Server Services}
+
+Each camera streams a single UDP video stream to the central server and the corresponding ports are defined in \epath{configs/cameras.yaml}. It streams live video through the \epath{/stream} namespace for ingestion by edge nodes and the \epath{/view} namespace for dashboard clients. The server also computes stream level metrics every 3 seconds and supports automatic bandwidth adaptation based on thresholds. The heatmap data is kept with a decay period of 300 seconds and a maximum of 10,000 points. The priority is weighted with HIGH = 3, MEDIUM = 2 and LOW = 1.
+
+The server exposes endpoints for event handling, motion data, heatmaps, camera management, access to recordings, playback, reconstruction and 15 seconds sample requests. The sample processing functionality offers direct computation of PSNR and SSIM for video quality assessment. Recordings are done on a rotating hourly basis and are retained for 7 days.
+
+The server also has adaptive streaming rules based on risk level, with corresponding quality, scale and bitrate-floor settings. The adaptation mechanism uses an exponential moving average (EMA) with a factor of 0.3, a 5 second cooldown and a 10-15 second lock on user defined overrides. These controls for adaptive streaming are built into the system, but are disabled by default.
+
+
+\section{Dashboard Views}
+
+The Next.js dashboard has five main views. The \epath{live/} view is the real time video stream with ROI overlays and state information, based on the route \epath{dashboard/src/app/live/page.js}. This view renders the shared home component. The epathmetrics/ view shows bitrate, PSNR/SSIM, risk level and state time-series data using Recharts line charts. The data is fetched from the epath/metrics endpoint on the server. The \epath{playback/} view supports event-centric forensic review and displays the integrity status of the corresponding manifest via the \epath{dashboard/src/app/playback/page.js} route and the \texttt{RecordingPlayback} component. The \epath{grid/} view is a multi camera display wall, implemented in \epath{dashboard/src/app/grid/page.js} with the \texttt{CameraGrid} component. The \epath{config/} view provides camera integration and related configuration on the dashboard side, via \epath{dashboard/src/app/config/page.js}.
+
+The dashboard also provides privacy controls for background blurring, face masking and ethical frame dropping based on the active YAML profile. In addition, the AUTO/MANUAL adaptation control and camera selector described in the Auto/Manual and Camera Integration sections enable users to directly control adaptation mode and camera selection. These features are implemented as part of the dashboard functionality and are presented in this thesis as system capabilities.
+
+
+\section{Live Monitoring Dashboard}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_dashboard_live.png}
+\caption{Live monitoring view of the implemented dashboard showing the camera stream with ROI overlays, the risk state readout, operational profiles, manual override sliders and stream metrics.}
+\label{fig:dashboard-live}
+\end{figure}
+
+The live view is using the main camera feed coming through the UDP/Socket.IO streaming pipeline with live overlays of ROI and state indicators. If the state is CRITICAL, the interface highlights HIGH priority ROIs in red and displays a banner that reads ``BUFFERING INCIDENT EVIDENCE'' to indicate the active incident buffering condition. The view also contains the \textit{SURVEILLANCE CONTROL CENTER} that provides operational profiles and manual override sliders and a bottom metric strip for displaying current stream information. The top bar shows the Live State, Auto-BW Lock and Server Status indicators for an instant overview of the current state of the system. This view is the main operator interface for monitoring and controlling the surveillance system.
+
+
+\section{User Control Interface}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_controls_primary.png}\\
+\small (a) Primary control sliders
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_controls_extra.png}\\
+\small (b) Additional configuration controls
+\end{minipage}
+\caption{User control interface: (a) operational profiles and manual override sliders; (b) detection interval, privacy controls, H.265 codec and maximum bitrate override.}
+\label{fig:user-controls}
+\end{figure}
+
+Operators can change Background Scale (0.2-1.0), Background Quality (5-50), ROI Quality (90-100) and Detect Every N Frames (1-15) in real time via \texttt{control} events for each \texttt{camera\_id}. We implement privacy controls on the \texttt{reconstruct} path, such as ethical black frames, kernel (99,99) background blurring and face blurring in HIGH priority regions. With AUTO adaptation enabled, these sliders are locked and display the AUTO badge. Moving any slider unlocks control back to MANUAL.
+
+
+\section{Bandwidth and Incident Monitoring}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_bandwidth.png}\\
+\small (a) Bandwidth monitoring
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_incidents.png}\\
+\small (b) Incident tracking and timeline
+\end{minipage}
+\caption{Live monitoring dashboards: (a) time series of bandwidth performance; (b) live incident terminal showing details for a CRITICAL event. Illustration of implementation only.}
+\label{fig:bandwidth-incidents}
+\end{figure}
+
+The bandwidth chart is fetched from the server \epath{/metrics} endpoint and drawn using Recharts line charts in \epath{metrics/page.jsx}. The incident terminal receives \epath{/event} broadcasts with \texttt{camera\_id}, \texttt{event\_id}, risk, state and frame ID per camera. Events records are persisted in the events CSV.
+
+\section{Activity Heatmap and Audio Pipeline}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_heatmap.png}
+\caption{Activity heatmap overlay and priority ROI, System readouts and activity legend with HIDE HEATMAP control. Heatmaps decay over 300 s, use up to 10000 weighted points, refresh every 5 frames.}
+\label{fig:heatmap}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_audio_monitor.png}\\
+\small (a) Audio monitoring interface
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_audio_tracking.png}\\
+\small (b) Audio event tracking and classification
+\end{minipage}
+
+\caption{Audio pipeline panels: (a) live monitoring with sound labels and confidence; (b) audio event records with class, confidence, event ID and timestamp.}
+\label{fig:audio-pipeline}
+\end{figure}
+
+\section{Multi Camera Support}
+
+The system can run multiple cameras at the same time end-to-end. Camera configurations are defined in \epath{configs/cameras}.yaml, e.g. \texttt{camera\_0} for a laptop webcam on UDP port 1234 and \texttt{camera\_1} for a phone camera on UDP port 1235. These configurations are loaded on server startup, one UDP listener per camera is created using \epath{server/server.js} with \texttt{addListener(port, cameraId)}. When an edge ID is seen for the first time, it is registered automatically from its frame message.
+
+Each \texttt{camera\_id} maintains independently camera specific risk states, resolutions, metric histories with the last 300 snapshots and UDP byte counters. On the dashboard, frames, metrics and `auto-state` updates are filtered by the selected camera. There is a camera selector in the live view and a dedicated multi camera grid view.
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_multicam.png}
+\caption{Multi camera grid view with per camera cards, Single View and Playback switching.}
+\label{fig:multicam}
+\end{figure}
+
+\section{Recording Playback and Incident Preservation}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{paper_playback.png}
+\caption{FigurePlayback interface for recordings showing camera/date selectors, playback controls, frame timeline, ROI overlay and file metadata. Supports forensic review in an event centric manner with integrity manifest status.}
+
+\label{fig:playback}
+\end{figure}
+
+Figure~\ref{fig:incident-preserver} shows pre/post-event buffering with a 15 second rolling pre-event buffer and a 10-second post-event recorder. Playback uses the stored event archives and their SHA-256 manifests. Manifest verification behaviour and exact byte scope are described in Chapter 10.
+
+
+\section{Auto and Manual Adaptation Settings}
+
+AUTO mode uses \texttt{auto\_adapt\_toggle} and \texttt{auto\_state} over Socket.IO to tune the four sliders according to measured throughput and smoothed risk, using an EMA factor of 0.3, a 5 second cooldown and a 10-15 s user override lock. In the default, MANUAL mode, all sliders are under operator control. When AUTO is selected, the sliders are locked and display the AUTO badge with a Sliders auto adjusted notice. If we move any slider it will switch control back to MANUAL and start the override lock timer as indicated by Auto-BW Lock.
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{paper_auto_manual.png}
+\caption{Auto vs.\ Manual adaptation settings.}
+\label{fig:auto-manual}
+\end{figure}
+
+\section{Dashboard Camera Integration System}
+
+The dashboard camera integration in the \epath{config/} route and \epath{dashboard/src/app/config/page.js} allows to add, edit and remove cameras by Camera ID, Name, Source, UDP port, FPS and enabled status. Camera sources can be configured as USB indexes, RTSP URLs or phone IP video URLs.The interface persists configurations to \epath{cameras.yaml} using the server’s GET/POST/DELETE \epath{/cameras} and POST \epath{/cameras/save} endpoints. Therefore, when adding cameras, the code does not need to be modified at all. The camera registry is shared between the live-view camera selector and the grid wall.
+
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.95\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_camera_config_active.png}\\
+\small (a) Active cameras registry
+\end{minipage}\\[4pt]
+\begin{minipage}{0.95\textwidth}
+\centering
+\includegraphics[width=\textwidth]{paper_camera_config_add.png}\\
+\small (b) Add camera form with source presets and file save
+\end{minipage}
+\caption{Dashboard camera integration system: (a) Camera Configuration page listing active cameras with Edit/Delete controls; b) New Camera form with presets for USB/IP/RTSP, camera ID, name, source, UDP port, frame rate and Add Camera/Save to File actions.}
+\label{fig:camera-integration}
+\end{figure}

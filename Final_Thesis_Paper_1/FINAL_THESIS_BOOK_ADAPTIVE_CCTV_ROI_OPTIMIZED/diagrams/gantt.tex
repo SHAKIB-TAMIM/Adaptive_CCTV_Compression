@@ -1,0 +1,54 @@
+% diagrams/gantt.tex — Professional thesis-style Gantt chart (vector, Times).
+% Timeline Aug 2025 -- Mar 2026, 8 project phases. Included via \input{diagrams/gantt}.
+% All dimensions are explicit centimetres so bars render as horizontal blocks.
+\begin{center}
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  tasklabel/.style={anchor=east, align=right, text width=4.6cm, font=\footnotesize, inner sep=2pt},
+  monthlabel/.style={anchor=south, font=\scriptsize\bfseries, inner sep=2pt},
+  bar/.style={fill=black!55!blue!45, draw=black, thick, rounded corners=2.5pt, minimum height=0.42cm, inner sep=0pt},
+  gridv/.style={draw=gray!35, thin},
+  gridh/.style={draw=gray!25, thin}
+]
+% Chart width: 8 months x 1.55cm = 12.40cm, origin x=0 at 01 Aug 2025.
+% Vertical month boundaries:
+\foreach \x in {0,1.55,3.10,4.65,6.20,7.75,9.30,10.85,12.40} {
+  \draw[gridv] (\x,0.15) -- (\x,-7.05);
+}
+% Horizontal task grid lines (9 lines for 8 tasks, row pitch 0.85cm):
+\foreach \y in {0,-0.85,-1.70,-2.55,-3.40,-4.25,-5.10,-5.95,-6.80} {
+  \draw[gridh] (0,\y) -- (12.40,\y);
+}
+% Month labels centred per column:
+\node[monthlabel] at (0.775,0.35) {Aug 2025};
+\node[monthlabel] at (2.325,0.35) {Sep 2025};
+\node[monthlabel] at (3.875,0.35) {Oct 2025};
+\node[monthlabel] at (5.425,0.35) {Nov 2025};
+\node[monthlabel] at (6.975,0.35) {Dec 2025};
+\node[monthlabel] at (8.525,0.35) {Jan 2026};
+\node[monthlabel] at (10.075,0.35) {Feb 2026};
+\node[monthlabel] at (11.625,0.35) {Mar 2026};
+% Task labels + horizontal bars (explicit centres/widths):
+\node[tasklabel] at (-0.25,-0.425) {Literature Review};
+\node[bar, minimum width=2.79cm] at (1.395,-0.425) {};
+\node[tasklabel] at (-0.25,-1.275) {Problem Definition \& Hypothesis};
+\node[bar, minimum width=2.48cm] at (2.79,-1.275) {};
+\node[tasklabel] at (-0.25,-2.125) {Data Collection \& Preprocessing};
+\node[bar, minimum width=2.79cm] at (4.495,-2.125) {};
+\node[tasklabel] at (-0.25,-2.975) {Model / Methodology Development};
+\node[bar, minimum width=3.41cm] at (6.355,-2.975) {};
+\node[tasklabel] at (-0.25,-3.825) {Experiment Setup \& Evaluation};
+\node[bar, minimum width=3.875cm] at (8.1375,-3.825) {};
+\node[tasklabel] at (-0.25,-4.675) {System / Prototype Integration};
+\node[bar, minimum width=2.635cm] at (9.0675,-4.675) {};
+\node[tasklabel] at (-0.25,-5.525) {User Testing \& Validation};
+\node[bar, minimum width=1.86cm] at (10.23,-5.525) {};
+\node[tasklabel] at (-0.25,-6.375) {Reporting \& Publication};
+\node[bar, minimum width=2.79cm] at (10.695,-6.375) {};
+% Timeline base line:
+\draw[thick, black] (0,-6.95) -- (12.40,-6.95);
+\node[font=\scriptsize, anchor=north] at (6.20,-7.02) {Timeline};
+\end{tikzpicture}%
+}
+\end{center}

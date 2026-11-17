@@ -25,6 +25,11 @@ import datetime
 import collections
 import json
 from detector import Detector
+from temporal_policy import (  # W3: risk-state temporal adaptation
+    STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
+    RISK_NORMAL_THRESHOLD, RISK_ALERT_THRESHOLD, RISK_CRITICAL_EXIT_THRESHOLD,
+    HYSTERESIS_FRAMES, RiskStateMachine, StateFrameDecimator, TimeWindowBuffer,
+    state_output_fps, state_gop)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from evaluation.rate_allocator import RateAllocator, RegionOfInterest
 
@@ -109,13 +114,8 @@ control = {
 }
 
 # -------------------- Risk / Event-State Constants --------------------
-STATE_NORMAL   = "normal"
-STATE_ALERT    = "alert"
-STATE_CRITICAL = "critical"
-
-RISK_NORMAL_THRESHOLD         = 0.30   # below => NORMAL
-RISK_ALERT_THRESHOLD          = 0.65   # above => CRITICAL
-RISK_CRITICAL_EXIT_THRESHOLD  = 0.50   # below exits CRITICAL (hysteresis)
+# STATE_* names, risk thresholds and the transition logic now live in
+# temporal_policy.py (shared with the offline recall simulator).
 
 # Compression profiles per surveillance state (None = use live user control value)
 STATE_COMPRESSION = {
@@ -145,6 +145,8 @@ class CodecManager:
 
     def __init__(self):
         self.process = None
+        self.current_state = None
+        self.native_fps = 15
         self.current_w = 0
         self.current_h = 0
         self.current_gop = 120
@@ -152,8 +154,10 @@ class CodecManager:
         self.current_codec = "libx265"
         self.current_bitrate = 2000
 
-    def start(self, w, h, fps, codec, bitrate, gop_size=None, udp_port=1234):
+    def start(self, w, h, fps, codec, bitrate, gop_size=None, udp_port=1234,
+              x265_params=None):
         self.stop()
+        self.current_x265_params = x265_params
 
         self.current_w = w
         self.current_h = h
@@ -196,12 +200,32 @@ class CodecManager:
             '-bufsize', f"{bitrate*2}k",
             '-g', str(gop_size),
             '-keyint_min', str(keyint_min),
+            *(['-x265-params', x265_params] if x265_params and codec == 'libx265' else []),
             '-f', 'mpegts',
             f'udp://127.0.0.1:{udp_port}'
         ]
 
         print(f"[CodecManager] Starting: {' '.join(cmd)}")
         self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def apply_state(self, state, native_fps):
+        """W3: one encoder restart per state change applying resolution,
+        output frame rate (native / integer stride) and a GOP defined in
+        seconds (NORMAL ~10 s background refresh with scenecut off)."""
+        self.native_fps = native_fps
+        w, h = self.RES_CONFIG[state]
+        fps = state_output_fps(native_fps, state)
+        gop = state_gop(native_fps, state)
+        x265 = "scenecut=0" if state == STATE_NORMAL else None
+        if (state == self.current_state and w == self.current_w and
+                h == self.current_h and gop == self.current_gop and
+                abs(fps - self.current_fps) < 1e-6):
+            return
+        print(f"[CodecManager] state={state}: {w}x{h} @ {fps:.2f} fps, GOP {gop}")
+        self.current_state = state
+        self.start(w, h, fps, self.current_codec, self.current_bitrate,
+                   gop_size=gop, udp_port=getattr(self, "current_udp_port", 1234),
+                   x265_params=x265)
 
     def set_gop(self, state):
         config = self.GOP_CONFIG.get(state)
@@ -559,11 +583,17 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
 
     # ── Risk / Event State Machine ──
     surveillance_state   = STATE_NORMAL
-    state_hysteresis_count = 0
-    HYSTERESIS_FRAMES    = 8            # frames to hold current state before downgrading
-    POST_EVENT_FRAMES    = POST_EVENT_SECONDS * target_fps
-    pre_event_buffer     = collections.deque(maxlen=PRE_EVENT_SECONDS * target_fps)
-    post_event_frames_remaining = 0
+    state_machine        = RiskStateMachine()
+    # W3: time-bounded, full-rate pre-event buffer (independent of the
+    # stored frame rate); frame cap = 2x nominal as a memory guard.
+    pre_event_buffer     = TimeWindowBuffer(PRE_EVENT_SECONDS,
+                                            max_frames=2 * PRE_EVENT_SECONDS * target_fps)
+    # open post-event windows: event_id -> {"until": t, "idx": n}. Several
+    # can be open at once, so a re-trigger inside an earlier event's post
+    # window no longer truncates that earlier archive (found by the W3
+    # recall replay, 2026-11-17).
+    post_windows         = {}
+    storage_decimator    = StateFrameDecimator(target_fps)
     event_id             = None
     prev_frame_gray      = None
     os.makedirs(EVENT_DIR, exist_ok=True)
@@ -575,7 +605,10 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         return
 
     h, w = frame.shape[:2]
-    codec_manager.start(w, h, target_fps, control['CODEC'], control['BITRATE'], udp_port=udp_port)
+    codec_manager.current_codec = control['CODEC']
+    codec_manager.current_bitrate = control['BITRATE']
+    codec_manager.current_udp_port = udp_port
+    codec_manager.apply_state(STATE_NORMAL, target_fps)
 
     optimizer = AdaptiveRateAllocator(
         total_budget_kbps=control['BITRATE'],
@@ -598,8 +631,10 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                 codec_manager.start(
                     codec_manager.current_w or w,
                     codec_manager.current_h or h,
-                    target_fps, control['CODEC'], control['BITRATE'],
-                    gop_size=codec_manager.current_gop
+                    codec_manager.current_fps, control['CODEC'], control['BITRATE'],
+                    gop_size=codec_manager.current_gop,
+                    udp_port=udp_port,
+                    x265_params=codec_manager.current_x265_params
                 )
                 last_codec  = control['CODEC']
                 last_bitrate = control['BITRATE']
@@ -676,38 +711,20 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             hour_now = datetime.datetime.now().hour
             risk = risk_score(rois, motion_area_frac, hour_now, scene_change_score)
 
-            # State machine transition with hysteresis
-            prev_state = surveillance_state
-            if risk >= RISK_ALERT_THRESHOLD:
-                surveillance_state      = STATE_CRITICAL
-                state_hysteresis_count  = HYSTERESIS_FRAMES
-            elif risk >= RISK_NORMAL_THRESHOLD:
-                if surveillance_state == STATE_CRITICAL:
-                    if risk < RISK_CRITICAL_EXIT_THRESHOLD:
-                        surveillance_state = STATE_ALERT
-                        state_hysteresis_count = HYSTERESIS_FRAMES
-                else:
-                    surveillance_state = STATE_ALERT
-            else:
-                if surveillance_state == STATE_CRITICAL:
-                    surveillance_state = STATE_ALERT
-                    state_hysteresis_count = HYSTERESIS_FRAMES
-                elif state_hysteresis_count > 0:
-                    state_hysteresis_count -= 1
-                else:
-                    surveillance_state = STATE_NORMAL
+            # State machine transition with hysteresis (temporal_policy)
+            surveillance_state, prev_state = state_machine.step(risk)
+            now_t = time.time()
 
-            # ── Adaptive GOP & Resolution on state transition ──
+            # ── Adaptive GOP, resolution & stored frame rate on transition ──
             if surveillance_state != prev_state:
-                codec_manager.set_gop(surveillance_state)
-                codec_manager.set_resolution(surveillance_state)
+                codec_manager.apply_state(surveillance_state, target_fps)
 
             # Trigger actions on transition into CRITICAL
             if prev_state != STATE_CRITICAL and surveillance_state == STATE_CRITICAL:
                 event_id = f"event_{int(time.time() * 1000)}"
                 print(f"[RISK] \u26a0 CRITICAL EVENT: {event_id} | risk={risk:.3f} | hour={hour_now}")
 
-                # Dump rolling pre-event buffer to disk
+                # Dump rolling pre-event buffer to disk (full-rate frames)
                 ev_dir = os.path.join(EVENT_DIR, event_id)
                 os.makedirs(ev_dir, exist_ok=True)
                 for idx, buf_entry in enumerate(pre_event_buffer):
@@ -715,6 +732,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     cv2.imwrite(ep, buf_entry["frame"])
                     with open(ep.replace(".jpg", "_meta.json"), "w") as mf:
                         json.dump({"frame_id": buf_entry["frame_id"],
+                                   "t": buf_entry.get("t"),
                                    "rois": buf_entry["rois"],
                                    "risk": buf_entry["risk"]}, mf)
 
@@ -729,16 +747,19 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     "num_rois": len(rois),
                     "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois]
                 })
-                post_event_frames_remaining = POST_EVENT_FRAMES
+                post_windows[event_id] = {"until": now_t + POST_EVENT_SECONDS, "idx": 0}
 
-            # Save post-event frames to event archive
-            if post_event_frames_remaining > 0 and event_id:
-                ev_dir = os.path.join(EVENT_DIR, event_id)
-                ep = os.path.join(ev_dir, f"post_{post_event_frames_remaining:05d}.jpg")
+            # Save post-event frames to event archive (time-based window,
+            # every analysed frame - not subject to storage decimation)
+            for ev_open in list(post_windows):
+                pw = post_windows[ev_open]
+                ev_dir = os.path.join(EVENT_DIR, ev_open)
+                ep = os.path.join(ev_dir, f"post_{pw['idx']:05d}.jpg")
                 cv2.imwrite(ep, frame)
-                post_event_frames_remaining -= 1
-                if post_event_frames_remaining == 0:
-                    print(f"[RISK] Post-event buffer complete: {event_id}")
+                pw["idx"] += 1
+                if now_t >= pw["until"]:
+                    del post_windows[ev_open]
+                    print(f"[RISK] Post-event buffer complete: {ev_open}")
                     # U6: tamper-evident manifest (not lossless/admissibility proof)
                     try:
                         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "evaluation"))
@@ -779,12 +800,16 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                 out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
             else:
                 out_frame = recon_frame
-            codec_manager.write(out_frame.tobytes())
+            # W3: stored stream is decimated per state; analysis is not.
+            if storage_decimator.keep(surveillance_state):
+                codec_manager.write(out_frame.tobytes())
 
-            # Maintain rolling pre-event buffer (original full-res frames)
-            pre_event_buffer.append({
+            # Maintain rolling pre-event buffer (original full-res frames,
+            # every analysed frame, bounded by PRE_EVENT_SECONDS)
+            pre_event_buffer.append(now_t, {
                 "frame":    frame.copy(),
                 "frame_id": frame_id,
+                "t":        now_t,
                 "rois":     [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois],
                 "risk":     round(risk, 4)
             })
@@ -865,14 +890,12 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                 finally:
                     control['SAVE_SAMPLE'] = False
 
-            # ── Adaptive FPS (slow down only in NORMAL + no ROIs) ──
-            if surveillance_state == STATE_NORMAL and len(rois) == 0:
-                current_fps = max(5, target_fps // 2)
-            else:
-                current_fps = target_fps
-
+            # ── Loop pacing: analysis always runs at target_fps (W3). The
+            # old NORMAL-state loop slow-down also slowed detection and the
+            # pre-event buffer; temporal savings now come from decimating
+            # the stored stream only (storage_decimator above).
             elapsed    = time.time() - last_send
-            sleep_time = max(0, (1.0 / current_fps) - elapsed)
+            sleep_time = max(0, (1.0 / target_fps) - elapsed)
             time.sleep(sleep_time)
             last_send  = time.time()
 

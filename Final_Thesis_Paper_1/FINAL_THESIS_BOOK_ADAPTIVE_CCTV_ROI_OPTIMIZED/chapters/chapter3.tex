@@ -1,0 +1,180 @@
+\section{Research Design}
+
+The research follows a design implement evaluate methodology. A complete edge cloud CCTV prototype was first implemented, followed by four evaluation phases conducted using frozen code and recorded provenance. The phases comprise Phase~1, public dataset probing using CDnet-2014 and UCF-Crime; Phase~2, group aware calibration of the risk score; Phase~3, controlled forensic integrity testing; and Phase~4, a locked same codec baseline and state of the art comparison. The evaluation protocols are described in this chapter, while numerical results are reported exclusively in Chapter~10, maintaining a clear separation between experimental methodology and results.
+
+\section{Conceptual Pipeline}
+
+The system implements the following conceptual processing pipeline as shown in the deployment view in Figure~\ref{fig:architecture} and the execution flowchart in Figure~\ref{fig:workflow}:
+
+\begin{itemize}
+\item CCTV/video source $\rightarrow$ Frame capture $\rightarrow$ Object detection $\rightarrow$ Object/ROI identification
+\item Risk/state assessment $\rightarrow$ ROI priority assignment $\rightarrow$ Adaptive compression and resource allocation
+\item Encoded stream and event buffer $\rightarrow$ Central server $\rightarrow$ Dashboard and monitoring.
+\end{itemize}
+
+Each stage is a working part, not a perfect block. The frame capture and detection is done on the edge node, the region of interest identification fuses the raw detections with temporal persistence, the risk assessment maps the ROI content, motion, time of night, scene change and density to a scalar risk score and a discrete state, the allocation maps the state and ROI maps to encoder settings, the event buffering preserves pre and post event context, with integrity manifests, the server relays streams and metrics and the dashboard visualises them.
+
+\section{Object Detection and ROI Construction}
+
+Detection is done using YOLOv8n (\epath{edge-node/detector.py}, class \texttt{YoloDetector}) with a default confidence threshold of 0.25 at the API level and 0.30 for all evaluation phases. The detected classes are prioritised using \texttt{priority\_for\_class}. COCO class 0 (person) is assigned HIGH priority, vehicle classes ${2,3,5,6,7}$ are given MEDIUM priority, and all other classes and background regions are assigned LOW priority.
+
+\texttt{merge\_rois} merges raw bounding boxes across frames (IoU threshold of 0.30, smoothing factor of 0.4). A time to live mechanism is used to keep each ROI for about 30 frames, so that there is temporal persistence over short detection gaps. For the comparison, we used a shared YOLO bounding box cache with 8 pixel dilation, so that all methods could operate on the same ROI geometry, as demonstrated by the actual cached boxes in Figure~\ref{fig:roi-overlay}.
+
+Detection is made every third frame (\texttt{DETECT\_EVERY\_N} = 3). If the frame mean intensity is less than 80, then pre-enhancement is applied by CLAHE. If no ROI is found and the measured scene change is higher than 0.10, a frame difference motion fallback is triggered.
+
+\section{Risk Scoring and State Assessment}
+
+The heuristic risk score (\texttt{risk\_score} in \epath{edge-node/capture\_stream.py}) is a weighted sum, capped at 1.0:
+
+\begin{equation}
+\begin{aligned}
+\mathrm{risk} = \min\bigl(1.0,\; &0.30\,n_{\mathrm{HIGH}} + 0.10\,n_{\mathrm{MED}} + 0.03\,n_{\mathrm{LOW}} \\
+&+ 0.25\,\mathrm{motion} + 0.20\,\mathrm{night} + 0.15\,\mathrm{scene} + \min(0.04\,n,\,0.15)\bigr)
+\end{aligned}
+\label{eq:risk}
+\end{equation}
+
+where $n_{\mathrm{HIGH}}$, $n_{\mathrm{MED}}$, and $n_{\mathrm{LOW}}$ denote the numbers of ROIs assigned to each priority level; \textit{motion} is the normalized frame difference magnitude; \textit{night} is a binary indicator that is active for hours $<6$ or $\geq 22$; \textit{scene} represents the scene change magnitude and the final term is a density bonus capped at 0.15. The risk score primarily represents the importance of detected objects and ROIs rather than an anomaly probability and it should not be interpreted as such. The rationale and implications of this distinction are discussed in Chapter~10.
+
+The risk score drives a three state machine with hysteresis, as shown in Figure~\ref{fig:state-machine}. A risk score of $\geq 0.65$ enters the CRITICAL state, while a score of $\geq 0.30$ enters the ALERT state. The CRITICAL state is exited only when the risk score falls below 0.50. These states control compression strength, output resolution (640$\times$480, 854$\times$480, or 1920$\times$1080), GOP structure, and adaptive frame rate.
+
+
+\section{Lagrangian Inspired Resource Allocation}
+
+The allocator (\epath{evaluation/rate_allocator.py}) distributes the available bitrate budget between ROI and background regions. Conceptually, it maximizes a weighted sum of regional utilities subject to a total bitrate constraint, using a Lagrange multiplier $\lambda$ such that each region receives a rate $R_i$ satisfying $\partial U_i / \partial R_i = \lambda$. Priority weights of HIGH = 1.0, MEDIUM = 0.4, and LOW = 0.1, together with state dependent ROI/background budget splits of 30/70 in NORMAL, 55/45 in ALERT, and 80/20 in CRITICAL, determine the relative allocation of bitrate. Individual ROI rates are constrained to [50, 60\% of the ROI budget].
+
+In the implementation, this formulation is solved as a practical heuristic using a 50 iteration bisection search over $\lambda \in [10^{-6},100]$ with a tolerance of 1.0. The allocator uses exponential rate utility models and complexity adjusted background quality to determine the final allocation. Accordingly, this thesis refers to the method consistently as a \textit{Lagrangian inspired heuristic resource allocation} approach. It is presented as a practical approximation and makes no claim of formally proven global optimality, guaranteed convergence or certified optimal bitrate savings.
+
+
+\section{Event Buffering and Forensic Chain}
+
+On entering CRITICAL, the edge node preserves a 15-second pre-event buffer (a frame deque at the operating frame rate) and records a 10 second post-event buffer, dumping frames as JPEG images with per frame JSON sidecars. After the post-event window completes, \epath{evaluation/forensic_chain.py} writes a SHA-256 hash chained manifest in which each entry links to the previous digest (genesis \texttt{GENESIS}). Verification recomputes digests and chain links over the stored files (Figure~\ref{fig:hashchain}). The guarantee tested in this thesis is exact byte integrity behaviour only: recompression, deletion, pixel modification, and sidecar edits are expected to break verification, while untouched evidence is expected to pass. No claim of legal admissibility, certification or compliance with standards is made.
+
+\section{Central Server and Dashboard}
+
+The central server, implemented using Node.js, Express, Socket.IO, and per camera UDP ingest, relays video streams, computes live metrics at 3 seconds intervals and supports automatic bandwidth adaptation. It also maintains decaying heatmaps and provides endpoints for event handling, motion data, camera management, recordings, playback, reconstruction and 15 seconds sample requests with direct PSNR/SSIM computation. The Next.js dashboard provides live, metrics, playback and multi-camera grid views, together with privacy controls for background blurring, face masking and ethical frame dropping.
+
+
+\section{Evaluation Protocols}
+
+\subsection{Phase 1: Public Dataset Probing}
+
+\textbf{Protocol} (\epath{evaluation/phase1_public_eval.py}): YOLOv8n was set up with a confidence threshold of 0.30 and an input width of 640 pixels. Inference was run on every 30th frame. 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+To ensure comparability, the risk score was frozen and the hour set to 14. For CDnet-2014, the motion threshold was set at 0.0005. The evaluated CDnet-2014 scenes were: \epath{baseline/highway}, \epath{baseline/pedestrians} and \epath{baseline/streetCornerAtNight}.
+
+For UCF-Crime, the videos \epath{Normal_015} and \epath{Normal_050} in the normal category and \epath{Fighting002} in the abnormal category were evaluated at the clip level. Frame level evaluation was not performed for \epath{Fighting002}, because the training split video for this sequence was not included in the annotation package we got. \epath{Burglary001} was excluded because its canonical file could not be independently verified and is therefore documented as not evaluated.
+
+We evaluated using per scene risk mean and standard deviation, detection rate and agreement between detection presence and ground truth motion in the temporal ROI. We ran a total of 514 sampled inferences, with no skipped or failed samples.
+
+
+\subsection{Phase 2: Group Aware Calibration}
+
+\textbf{Protocol} (\epath{evaluation/phase2\_calibration.py}): The calibration dataset consisted of 64 labelled seconds of three thesis clips (\texttt{day\_person}, \texttt{day\_empty} and \texttt{night}) with 17 positive and 47 negative samples. YOLO was only used as an assistance tool, labels were manually, visually verified. A single false positive was detected and corrected at the 12 second mark of the night clip and was a traffic cone.
+
+We defined the model as $P(y{=}1)=\mathrm{sigmoid}(a+b\cdot\mathrm{risk})$ with frozen per second mean risk values and deterministic LBFGS fitting. We used Leave One Video Out(LOVO) cross validation with three folds, \texttt{day\_empty}, \texttt{night}, and \texttt{day\_person}, as the test videos. A descriptive fit was also performed on the whole data set.
+
+All positive samples came from one video, such that two test folds contained only one class and AUC was undefined by design. Also, the other split training fold had no positive samples, so it was not possible to fit the model on that fold. So the full set metrics are reported as descriptive, in sample, apparent results not as estimates of independent generalisation.
+
+\subsection{Phase 3: Forensic Integrity}
+
+\textbf{Protocol} (\epath{evaluation/phase3\_forensics.py}): The source video was \epath{data/thesis\_clips/motion\_only.mp4} with 235 frames at 720p. Frames were extracted as JPEG files at quality 2 and JSON sidecars were created for the resulting files, as well as a SHA-256 hash chain.
+
+Five cases were tested against pre-registered expectations: the original data set (expected PASS); a clean control (expected PASS); a recompressed version compared to the original using libx264 CRF 23 (expected FAIL, as exact byte hashes are inherently sensitive to transcoding and this result represents a predicted limitation rather than an experimental failure); a recompressed data set with its own regenerated manifest (expected PASS); and a tampered data set that included blackout boxes on frames 50, 100 and 150 deletion of \epath{ev\_00200.jpg}, and modification of the \epath{ev\_00100_meta.json} sidecar (expected FAIL with localisation, shown in Figure~\ref{fig:hashchain}).
+
+The evaluation metrics were: number of files checked, missing files, hash mismatches, chain mismatches, first detected failure, localisation precision, recall and false alarms on clean cases.
+
+\subsection{Phase 4: Locked Baseline Comparison}
+
+\textbf{Protocol} (\epath{evaluation/phase4\_sota.py}): The main evaluation clip was \epath{motion\_only.mp4} (720p, 235 frames). We used \epath{day\_empty.mp4} (777 frames, no ROI) as a control clip. We compared four methods, Method~A (uniform encoding), Method~B (ROI-QP), Method~C (foreground/background splitting with the frame-0 background frozen at $0.5\times$ scale) and Method D, the proposed adaptive ROI. Bitrate targets in the final locked run formed a common ladder for all four methods: 300/600/1200/1800/2400/3600 kbps on the primary clip and 300/1200 kbps on the control clip. (An earlier v2 protocol used method specific ladders; it was superseded by the common ladder before the final run.)
+
+All methods used the same source material, resolution, number of frames, GOP length of 60 (minimum of 30 keyframes), the medium preset and libx265. For each source frame a single shared pass of YOLOv8n was performed with a confidence threshold of 0.30 and detections saved to JSON cache. We built the evaluation masks from the cached source boxes with 8 pixel dilation and union operations. We never used encoder outputs to build the evaluation masks. Two risk thresholds of 0.30 and 0.65 were used without hysteresis, which is a known deviation from the live system. Method~B used a background scale of 0.25 while Method~D used state-dependent background scales of 0.35, 0.60 and 1.00.
+
+The evaluation metrics used were real bitrate, global PSNR/SSIM, PSNR/SSIM calculated on the ROI and background masks and detector consistency. To test for detector consistency, we again ran detection on the encoded outputs with the same YOLOv8n configuration, which we treat as an internal consistency test rather than an independent detection accuracy measure. In the final locked run the encoded output recount was skipped (\texttt{--skip-det}); the single shared source frame detection pass was still performed and cached for ROI construction.
+
+BD-rate uses ROI-PSNR as the primary distortion (global PSNR secondary). A comparison is valid only with at least 4 measured points per curve, at least 4 points of each curve inside the shared interval, at least 1 dB of shared width, finite cubic log2-rate fits with RMSE at most 1.0 and integration strictly over the shared interval. Method C (intentional frozen frame-0 background) is classified ineligible by design with no quality overlap on moving camera content and is reported N/A while retained in tables and plots. The uniform path is a single encode by design. It used a raw video pipe for encoding, so there was no intermediate file.
+
+Before any final CSV writing, three pre-results fixes were applied and documented in the provenance file (eval-pair list aliasing fix; DILATE-pixel union in the ROI metric mask; single shared YOLO instance for all recounts) in addition to the v2--v5 protocol amendments (ROI-PSNR primary and per-comparison validity; corrected planar I420 offsets with strict output validation; fixed risk-state background scales; alignment of the clipped 8 pixel ROI restoration with the dilated ROI metric). These changes did not affect the semantics of the recount. The final locked run (v5) had no encoding, validation or metric failures, took about 3.3 hours (11{,}793.7 s) on the CPU only evaluation machine (32 valid outputs: 24 primary, 8 control). The fairness lock is summarized in Table~\ref{tab:fairness}.
+
+\begin{table}[H]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Phase~4 Fairness lock}
+\label{tab:fairness}
+\begin{tabular}{|l|p{8.6cm}|}
+\hline
+\textbf{Dimension} & \textbf{Locked value} \\
+\hline
+Source clips & motion\_only (720p, 235 frames, primary); day\_empty (777 frames, control) \\
+Codec & libx265, medium preset, GOP 60, keyint minimum 30 \\
+Targets & common ladder 300/600/1200/1800/2400/3600 primary (all methods); 300/1200 control \\
+Detections & one shared YOLOv8n pass per source frame, confidence 0.30, cached JSON \\
+ROI mask & source boxes and 8 pixel dilation, union per frame \\
+Risk & thresholds 0.30 / 0.65 \\
+Background & scales 0.25 (B); 0.35 / 0.60 / 1.00 (D)\\
+Outputs & 32 valid video-only HEVC Main / yuv420p / BT.709 files \\
+BD-rate (ROI-PSNR vs.\ uniform; negative = fewer bits at equal ROI quality) & Proposed $-8.62\%$; ROI-QP $-8.14\%$; global PSNR withheld (insufficient overlap); FG/BG split N/A \\
+Runtime & 11{,}793.7 s on CPU-only i3-6006U \\
+Superseded BD-rates (v2/v4 regimes) & under review and never reused \\
+\hline
+\end{tabular}
+\end{table}

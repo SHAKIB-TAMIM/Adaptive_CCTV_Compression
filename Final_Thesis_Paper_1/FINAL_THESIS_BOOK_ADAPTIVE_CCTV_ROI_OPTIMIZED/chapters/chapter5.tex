@@ -1,0 +1,35 @@
+\section{Hardware Based Tools}
+
+All experiments presented in this thesis were executed on CPU-only hardware. The main evaluation system used an Intel Core i3-6006U CPU @ 2.00,GHz with 4 logical cores and around 7.6,GB, of memory. This hardware limitation is relevant to the performance results reported throughout the thesis. The system does not assume GPU acceleration and reports frame rate values only where directly measured. The live capture rig consists of commodity devices as specified in \epath{configs/cameras.yaml} (e.g., a laptop webcam and a network connected phone camera) consistent with the low cost deployment scenario the system targets.
+
+The thesis evaluation clips in \epath{data/thesis_clips/} are \epath{day_person.mp4}, \epath{day_empty.mp4}, \epath{night.mp4}, \epath{motion_only.mp4} in 720p and \epath{crowd.mp4}. These clips were locally recorded or compiled and used for system calibration, forensic analysis and baseline comparison.
+
+\section{Software Based Tools}
+
+Our software stack consists of object detection, video encoding, transport and visualisation tools. For object detection, YOLOv8n (\epath{models/yolov8n.pt}) is used in Python. YOLOv8n was selected because of its lightweight design and CPU-only edge operation. Video encoding and decoding are handled by FFmpeg, which uses libx265 (HEVC) for the locked Phase~4 comparison, but the larger evaluation framework also supports libx264, SVT-AV1, and VP9.
+
+The edge-node and experiment scripts are implemented in Python, detection with PyTorch and Ultralytics, OpenCV for frame processing, scikit-image for PSNR/SSIM calculation and logistic fitting for calibration. The main server is built on Node.js, Express and Socket.IO for real time data transport. The dashboard is built with Next.js and provides live metrics, playback and multi camera grid views.
+
+Support utilities include YAML based configuration profiles for balanced, high quality, ultra low bandwidth and privacy modes, per camera UDP transport and SHA-256 hash chaining for forensic manifests. We use Git for version control and each output directory of an experiment contains a \epath{provenance.json} file that tracks the execution command, timestamp, Git commit, CPU information and configuration. These records constitute the basis for the traceability and reproducibility of the experiments throughout the thesis.
+
+
+\begin{table}[H]
+\centering
+\small
+\caption{Technology stack of the implemented system}
+\label{tab:tech-stack}
+\begin{tabular}{|l|p{8.5cm}|}
+\hline
+\textbf{Layer} & \textbf{Technology} \\
+\hline
+Object detection & YOLOv8n (Ultralytics), confidence $\approx$ 0.30 in evaluation \\
+Video encoding & FFmpeg (libx265 primary; libx264, SVT-AV1, VP9 available) \\
+Edge node & Python, OpenCV, torch \\
+Central server & Node.js, Express, Socket.IO, UDP ingest \\
+Dashboard & Next.js (live, metrics, playback, grid views) \\
+Configuration & YAML profiles (4 deployment presets) \\
+Integrity & SHA-256 hash chains, JSON sidecar manifests \\
+Metrics & PSNR/SSIM (scikit-image), VMAF via FFmpeg where available \\
+\hline
+\end{tabular}
+\end{table}

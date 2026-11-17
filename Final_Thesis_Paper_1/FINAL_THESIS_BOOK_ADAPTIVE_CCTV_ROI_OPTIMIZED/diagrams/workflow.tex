@@ -1,0 +1,50 @@
+% diagrams/workflow.tex — End-to-end execution flowchart.
+% Verified against edge-node/capture_stream.py (capture, CLAHE, detect-every-3,
+% motion fallback, merge_rois TTL, risk_score, hysteresis state machine,
+% event open/post, forensic_chain.write_manifest, transmit) and server ingest.
+% Layout uses generous vertical spacing and boxed yes/no labels so no text
+% touches any box edge or arrow.
+\begin{center}
+\resizebox{0.92\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  proc/.style={rectangle, draw, thick, rounded corners, fill=white,
+    text width=4.8cm, minimum height=0.85cm, align=center, inner sep=4pt},
+  decision/.style={diamond, draw, thick, fill=gray!10, aspect=2.0,
+    text width=2.8cm, align=center, font=\footnotesize, inner sep=3pt},
+  arrow/.style={->, >=stealth, thick},
+  yn/.style={font=\scriptsize, fill=white, inner sep=2pt, draw=gray!50, rounded corners=2pt}
+]
+\node[proc] (start) at (0,0) {START: acquire frame from CCTV source};
+\node[proc] (pre) at (0,-1.65) {Preprocess (CLAHE if mean $< 80$)};
+\node[proc] (det) at (0,-3.30) {YOLOv8n inference (every 3rd frame, conf 0.30)};
+\node[decision] (dobj) at (0,-5.20) {Objects detected?};
+\node[proc] (mfb) at (5.6,-5.20) {Motion fallback check (scene $> 0.10$)};
+\node[proc] (merge) at (0,-7.20) {Merge ROIs (IoU 0.30, TTL 30 frames)};
+\node[proc] (risk) at (0,-8.95) {Compute risk score (Eq.~4.1)};
+\node[proc] (state) at (0,-10.70) {Update state: NORMAL / ALERT / CRITICAL};
+\node[decision] (dcrit) at (0,-12.60) {CRITICAL?};
+\node[proc] (evbuf) at (-5.6,-12.60) {Preserve 15\,s pre + 10\,s post buffers; write SHA-256 manifest};
+\node[proc] (alloc) at (0,-14.50) {Allocate bitrate; set GOP / resolution / quality};
+\node[proc] (enc) at (0,-16.15) {FFmpeg encode; transmit (UDP / Socket.IO)};
+\node[proc] (srv) at (0,-17.80) {Server: ingest, metrics, heatmap, record};
+\node[proc] (end) at (0,-19.45) {Dashboard / storage / verification; NEXT FRAME};
+
+\draw[arrow] (start) -- (pre);
+\draw[arrow] (pre) -- (det);
+\draw[arrow] (det) -- (dobj);
+\draw[arrow] (dobj.east) -- node[yn, above, yshift=2pt] {no} (mfb.west);
+\draw[arrow] (dobj.south) -- node[yn, left, xshift=-2pt] {yes} (merge.north);
+\draw[arrow] (mfb.south) |- (merge.east);
+\draw[arrow] (merge) -- (risk);
+\draw[arrow] (risk) -- (state);
+\draw[arrow] (state) -- (dcrit);
+\draw[arrow] (dcrit.west) -- node[yn, above, yshift=2pt] {yes} (evbuf.east);
+\draw[arrow] (dcrit.south) -- node[yn, left, xshift=-2pt] {no} (alloc.north);
+\draw[arrow] (evbuf.south) |- (alloc.west);
+\draw[arrow] (alloc) -- (enc);
+\draw[arrow] (enc) -- (srv);
+\draw[arrow] (srv) -- (end);
+\end{tikzpicture}%
+}
+\end{center}
