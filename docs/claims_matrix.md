@@ -29,18 +29,38 @@ Phases 1–3 evidence: `experiments/phase{1,2,3}_*` (git `7e08016`).
 | C21 | v4→v5 correction effect | core PSNR −0.046…+0.053 dB; guard ring +2.597…+10.646 dB; ROI-PSNR +0.204…+2.909 dB | `v4_v5_paired_comparison.csv` | `compare_v4_v5.py` (snapshot in v5 dir) | 5d42689 |
 | C22 | Detector recount | skipped in v5 (`--skip-det`); v4 recount 1.0 = internal consistency only | `provenance.json` (command); v4 dir SUPERSEDED.md | same | 5d42689 |
 
-### Phase 2 W2/W3 (2026-11-16/17) — evidence `experiments/phase2_w2w3_20261116/` (see SUMMARY.md); code uncommitted (`/evaluation/` git-ignored)
+### Phase 2 W2/W3 (2026-11-16/17) — evidence `experiments/phase2_w2w3_20261116/` (see SUMMARY.md); code in commit 8e4b5a6
 
 | # | Claim | Value | Evidence file | Producing script | Commit |
 |---|-------|-------|---------------|------------------|--------|
-| C23 | Static-camera detection accuracy | 14/14 (9 static, 5 moving incl. 3 synthetic pan/shake) | `static_detection.csv` | `evaluation/w2_static_detect_eval.py` | uncommitted |
-| C24 | Long-GOP (10 s, scenecut off) global BD-rate vs uniform, static scenes | −7.16 / −21.27 / −9.40 / −5.60 % (highway / pedestrians / streetCornerAtNight / day_empty) | `static_rd/bd_rate.csv` | `evaluation/w2_static_rd.py` | uncommitted |
-| C25 | NORMAL config (mild offsets) ROI-PSNR BD-rate | −21.92 / −33.70 / −64.64 % (highway / pedestrians / night); global +23.40 / +19.30 / −1.62 %, empty −6.66 % | `static_rd/bd_rate.csv` | same | uncommitted |
-| C26 | W1 default offsets over-aggressive on static scenes | S3-normal global BD +218.32 % (highway), +482.19 % (pedestrians) | `static_rd/bd_rate.csv` | same | uncommitted |
-| C27 | CRITICAL event recall under W3 temporal policy | 65/65 (100 %), 0.0 s onset delay; legacy 59/65, coupled 42/65 | `event_recall/summary.json`, `recall.csv` | `evaluation/w3_event_recall.py` | uncommitted |
-| C28 | Event archive integrity under W3 | pre 65/65, post 65/65 full-rate & full-span | `event_recall/archives.json` | same | uncommitted |
-| C29 | Per-state stored rates (CRF 28) | see `state_rates/state_rates.csv` (e.g. highway 174.1 uniform → 65.7 NORMAL kbps) | `state_rates/state_rates.csv` | `evaluation/w3_state_rates.py` | uncommitted |
-| C30 | 24 h storage reduction (measured rates × ASSUMED occupancy) | quiet profile 55.3–72.1 %, busy 33.3–52.2 %; ceiling 58.2–74.8 % | `state_rates/storage_24h.csv`, `occupancy_sweep.csv` | same + `storage_duty_cycle.py` | uncommitted |
+| C23 | Static-camera detection accuracy | 14/14 (9 static, 5 moving incl. 3 synthetic pan/shake) | `static_detection.csv` | `evaluation/w2_static_detect_eval.py` | 8e4b5a6 |
+| C24 | Long-GOP (10 s, scenecut off) global BD-rate vs uniform, static scenes | −7.16 / −21.27 / −9.40 / −5.60 % (highway / pedestrians / streetCornerAtNight / day_empty) | `static_rd/bd_rate.csv` | `evaluation/w2_static_rd.py` | 8e4b5a6 |
+| C25 | NORMAL config (mild offsets) ROI-PSNR BD-rate | −21.92 / −33.70 / −64.64 % (highway / pedestrians / night); global +23.40 / +19.30 / −1.62 %, empty −6.66 % | `static_rd/bd_rate.csv` | same | 8e4b5a6 |
+| C26 | W1 default offsets over-aggressive on static scenes | S3-normal global BD +218.32 % (highway), +482.19 % (pedestrians) | `static_rd/bd_rate.csv` | same | 8e4b5a6 |
+| C27 | CRITICAL event recall under W3 temporal policy | 65/65 (100 %), 0.0 s onset delay; legacy 59/65, coupled 42/65 | `event_recall/summary.json`, `recall.csv` | `evaluation/w3_event_recall.py` | 8e4b5a6 |
+| C28 | Event archive integrity under W3 | pre 65/65, post 65/65 full-rate & full-span | `event_recall/archives.json` | same | 8e4b5a6 |
+| C29 | Per-state stored rates (CRF 28) | see `state_rates/state_rates.csv` (e.g. highway 174.1 uniform → 65.7 NORMAL kbps) | `state_rates/state_rates.csv` | `evaluation/w3_state_rates.py` | 8e4b5a6 |
+| C30 | 24 h storage reduction (measured rates × ASSUMED occupancy) | quiet profile 55.3–72.1 %, busy 33.3–52.2 %; ceiling 58.2–74.8 % | `state_rates/storage_24h.csv`, `occupancy_sweep.csv` | same + `storage_duty_cycle.py` | 8e4b5a6 |
+
+### Phase 2 completion (2026-11-17…27) — G1/G3, tasks 2.6, 2.10, 2.16 — evidence `experiments/g1_calibration_20261117/` (C31–C39) and `experiments/phase2_live_roi_20261127/` (C40–C43), see their SUMMARY.md; code uncommitted (new files)
+
+Held-out TEST split, 8 static scenes; candidates pre-registered in `PREREGISTRATION.md` before any TEST encode. "Significant loss" = paired-bootstrap 95 % CI entirely above 1 pt.
+
+| # | Claim | Value | Evidence file | Producing script | Commit |
+|---|-------|-------|---------------|------------------|--------|
+| C31 | S3 ROI BD-rate vs uniform (x265 medium, GOP 300), TEST | balanced `S3[qh-0.05,qbg0.05]` −31.15 % (8/8 valid); G1-primary `S3[qh-0.05,qbg0.15]` −37.08 % (8/8); full-frame −10.28 % / +7.14 % | `summary_test.json`, `bd_test.csv` | `evaluation/g1_calibration.py --stage test` | uncommitted |
+| C32 | G3 — BD validity of the proposed method | PASS: ROI, full-frame and background BD-rate valid on 8/8 TEST scenes for both S3 candidates | `bd_test.csv` | same | uncommitted |
+| C33 | G1 verdict (pre-registered rule) | FAIL: G1-primary 0/8, balanced 1/8 scenes (≥5 needed). Cut at matched ROI quality, mean: 18.2 / 26.9 % (ladder point), 32.9 / 38.3 % (interpolated); ≥40 % interpolated on 3 / 4 scenes | `g1_verdict.csv`, `g1_verdict.json`, `g1_map_ci.json` | `g1_calibration.py --stage map`, `independent_map.py`, `g1_map_ci.py` | uncommitted |
+| C34 | Matched-quality cut is bounded by ROI coverage | Spearman ρ(ROI area, interpolated cut) = −0.71 (p = 0.047) balanced, −0.93 (p = 0.001) primary; ≥40 % only at ROI coverage ≤ ~20 % | `g1_map_ci.json` (`scene_coverage`), `g1_verdict.csv` | `evaluation/g1_map_ci.py` | uncommitted |
+| C35 | Detection preservation, independent detector (Faster R-CNN R50-FPN v2, pooled AP@0.5, 2000 paired resamples) | balanced: significant loss on 0/8 scenes (night +4.7 [−0.3, 9.9] pts); primary: 1/8 (night +10.1 [4.7, 15.8]) | `g1_map_ci.json` | same | uncommitted |
+| C36 | Resolution of 20-frame class-mean mAP | one instance of the rarest class = median 16.7 pts (1.7–25) → a ≤1 pt criterion is not measurable at this sample size | `g1_map_ci.csv` (`resolution_pts`) | same | uncommitted |
+| C37 | ROI recall limits sparse/night scenes | reference objects outside every ROI region: night 48/90, streetCorner 7/14 (highway 0/94, ucf_normal50 3/427) | `g1_map_ci.json` (`scene_coverage`) | same | uncommitted |
+| C38 | 2.10 composite mode (cached background + ROI) | ROI BD −32.97 % (7/8 valid); full-frame/background BD not computable (0/8 overlap); significant pooled-AP loss on 5/7 scenes (night −65 pts) → archival tier only | `bd_test.csv`, `summary_test.json`, `g1_map_ci.json` | `g1_calibration.py`, `g1_map_ci.py` | uncommitted |
+| C39 | 2.16 RateAllocator as its own method | ROI BD −17.45 % (3/8 valid); full-frame +83.37 % (8/8); G1 0/8; significant pooled-AP loss 2/8 → dominated by fixed S3 offsets | `summary_test.json`, `g1_verdict.csv`, `g1_map_ci.json` | same | uncommitted |
+| C40 | 2.6 live-node ROI recording: integrity | 2 scenes × (before/after fix): all checks pass — 445/445 and 510/510 kept frames in hash-verified, decodable, contiguous segments; per-state size/fps per policy; CRITICAL segments region-free; 178/178 segment hashes reproduced bit-exactly on re-run | `experiments/phase2_live_roi_20261127/*/summary.json` | `evaluation/live_roi_smoke.py` | uncommitted |
+| C41 | 2.6 live ROI effect vs neutral twin (same frames; x265 veryfast CRF 28; single operating point) | pedestrians ALERT +1.18 dB ROI-PSNR, +0.31 dB BG, +13.2 % bytes; NORMAL +1.07 dB ROI, −1.03 dB BG, −15.0 % bytes; empty-scene NORMAL −48.0 % bytes at −2.73 dB BG | `fixed_pedestrians/summary.json`, `fixed_empty_crowd/summary.json` | same | uncommitted |
+| C42 | Live (UDP) encoder restarts, optimizer on | before fix 184 / 192 starts per run (≈ 1 per 2 CRITICAL frames; pre-existing since 5d42689); after fix 10 / 16 (startup + 1 per state change + ≤ 1 retune per 2 s) | before: `run.log`, `pedestrians/run.log` ("Starting:" lines); after: `fixed_*/summary.json` (`encoder_starts`) | same | uncommitted |
+| C43 | RateAllocator per-frame cost: O(n²) → O(n) in ROIs, outputs unchanged | `build_rd_model`/`allocate` bit-identical on 400/400 randomized cases vs frozen pre-fix copy; 25-ROI crowd 846.5 → 30.9 ms/frame; live crowd excerpt (120 frames, cProfile, CPU shared with MEVA): complexity calls 76,373 → 2,851, wall 267.5 → 160.2 s, recordings bit-identical | `experiments/phase2_live_roi_20261127/profile_crowd/allocator_equivalence.txt`, `prof.out`, `prof_after.out`, `run*/summary.json` | `evaluation/test_rate_allocator_equivalence.py`, `evaluation/live_roi_smoke.py` | uncommitted |
 
 ## Demoted / superseded (must NOT appear as findings)
 - +67.72% / +73.39% ROI-PSNR BD-rate; +116.27% / +87.14% global BD-rate (v4 regime)
