@@ -155,8 +155,24 @@ class RateAllocator:
         })
 
         # ROI regions
-        for i, roi in enumerate(sorted_rois):
-            complexity = self.compute_region_complexity(frame, roi.bbox)
+        # Each ROI's complexity is computed once, and so is the normaliser.
+        # Both used to be recomputed inside the loop (O(n^2) crop statistics
+        # per frame: ~650 for a crowd of ~25 people, ~0.6 s/frame on the
+        # edge node; found by the task 2.6 live check, 2026-11-27). Same
+        # arithmetic in the same order, so the output is bit-identical
+        # (evaluation/test_rate_allocator_equivalence.py).
+        frame_area = self.res_w * self.res_h
+        complexities = [self.compute_region_complexity(frame, r.bbox) for r in sorted_rois]
+        norm = max(
+            sum(
+                PRIORITY_WEIGHTS.get(r.priority, 0.1)
+                * c
+                * (0.5 + 0.5 * ((r.bbox[2]-r.bbox[0])*(r.bbox[3]-r.bbox[1]))/frame_area)
+                for r, c in zip(sorted_rois, complexities)
+            ),
+            1e-6,
+        )
+        for i, (roi, complexity) in enumerate(zip(sorted_rois, complexities)):
             alpha = PRIORITY_WEIGHTS.get(roi.priority, 0.1)
 
             # Boost weight for tracked individuals (temporal consistency)
@@ -164,20 +180,11 @@ class RateAllocator:
                 alpha *= 1.3
 
             roi_area = max(1, (roi.bbox[2] - roi.bbox[0]) * (roi.bbox[3] - roi.bbox[1]))
-            frame_area = self.res_w * self.res_h
             area_fraction = roi_area / frame_area
 
             # Allocate proportional to importance × complexity × area
             importance = alpha * complexity * (0.5 + 0.5 * area_fraction)
-            per_roi_budget = roi_budget * importance / max(
-                sum(
-                    PRIORITY_WEIGHTS.get(r.priority, 0.1)
-                    * self.compute_region_complexity(frame, r.bbox)
-                    * (0.5 + 0.5 * ((r.bbox[2]-r.bbox[0])*(r.bbox[3]-r.bbox[1]))/frame_area)
-                    for r in sorted_rois
-                ),
-                1e-6,
-            )
+            per_roi_budget = roi_budget * importance / norm
             per_roi_budget = max(self.min_roi_kbps, min(per_roi_budget, roi_budget * 0.6))
 
             regions.append({
