@@ -49,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 
-PRIORITY_OFFSET_KEY = {"high": "q_high", "medium": "q_med", "low": None}  # low -> background
+PRIORITY_OFFSET_KEY = {"high": "q_high", "medium": "q_med", "low": None}  # low -> q_med (addroi_chain falls back to q_med; G1 results use this)
 
 
 def probe(path):
