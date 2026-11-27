@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""
+Task 2.6 end-to-end check: run the REAL live edge node
+(edge-node/capture_stream.py main loop: YOLOv8n detector, risk state
+machine, W3 temporal policy, UDP H.265 preview, --record-dir ROI recorder)
+on a video file, then verify what the ROI recorder wrote.
+
+Isolation (nothing outside --out is written):
+  * a local python-socketio stub server stands in for server/server.js
+    (HTTP posts from the node get 404s, which the node ignores);
+  * EVENT_DIR (normally server/events, tracked in git) -> <out>/events;
+  * cwd -> <out>; detector weights by absolute path; UDP preview to an
+    unused local port (fire-and-forget);
+  * the node's clock is pinned to 14:00 so the after-hours risk bonus
+    (22:00-06:00) cannot depend on when the check is run;
+  * the camera is a file reader that, at end of file, ends the node's loop
+    through the node's own shutdown path (KeyboardInterrupt -> finally:
+    recorder.close()).
+
+A tee sees every set_state/push the node makes and mirrors them into a
+second recorder with NEUTRAL offsets (same frames, states and GOPs), so the
+ROI effect is measured on identical input.
+
+Checks:
+  1. every pushed frame is in a segment, in push order;
+  2. every segment decodes to its recorded frame count, its SHA-256 matches
+     segments.jsonl, and its size/fps match the state policy;
+  3. CRITICAL segments carry no ROI regions; NORMAL/ALERT segments carry
+     regions exactly when boxes were pushed during them;
+  4. ROI-PSNR / background-PSNR / bytes, ROI offsets vs neutral, on every
+     3rd pushed frame (ROI = union of the boxes pushed with that frame).
+
+Usage:
+  python3 evaluation/live_roi_smoke.py --out experiments/phase2_live_roi_20261127
+  python3 evaluation/live_roi_smoke.py --out experiments/phase2_live_roi_20261127/pedestrians \
+      --input experiments/phase2_w2w3_20261116/sources/cdnet_pedestrians.mp4
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+EDGE = ROOT / "edge-node"
+CLIPS = ROOT / "data" / "thesis_clips"
+SAMPLE_EVERY = 3
+NEUTRAL = {"q_high": 0.0, "q_med": 0.0, "q_bg": 0.0}
+
+
+def make_input(path, src=None):
+    """Default: empty scene -> crowd -> empty scene, 1280x720 @ 15 fps.
+    With src: that clip at its native size @ 15 fps. Near-lossless x264."""
+    tmp = path.with_suffix(".part.mp4")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if src:
+        cmd += ["-i", str(src), "-vf", "fps=15,setsar=1"]
+    else:
+        parts = [CLIPS / "day_empty.mp4", CLIPS / "crowd.mp4", CLIPS / "day_empty.mp4"]
+        fc = "".join(f"[{i}:v]fps=15,scale=1280:720:flags=area,setsar=1[v{i}];"
+                     for i in range(3)) + "[v0][v1][v2]concat=n=3:v=1:a=0[v]"
+        for p in parts:
+            cmd += ["-i", str(p)]
+        cmd += ["-filter_complex", fc, "-map", "[v]"]
+    cmd += ["-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-g", "15",
+            "-pix_fmt", "yuv420p", str(tmp)]
+    subprocess.run(cmd, check=True)
+    tmp.rename(path)        # an interrupted build never leaves a partial input
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def start_stub_server(port):
+    import socketio
+    from socketserver import ThreadingMixIn
+    from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+    srv = socketio.Server(async_mode="threading")
+    stats = {"connects": 0, "events": 0}
+
+    @srv.on("connect", namespace="/stream")
+    def _c(sid, environ, auth=None):
+        stats["connects"] += 1
+
+    @srv.on("*", namespace="/stream")
+    def _any(event, sid, *a):
+        stats["events"] += 1
+
+    class TServer(ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+
+    class Quiet(WSGIRequestHandler):
+        def log_message(self, *a):
+            pass
+
+    httpd = make_server("127.0.0.1", port, socketio.WSGIApp(srv),
+                        server_class=TServer, handler_class=Quiet)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, stats
+
+
+def psnr(a, b, mask):
+    if not mask.any():
+        return None
+    e = ((a.astype(np.float64) - b.astype(np.float64)) ** 2)[mask].mean()
+    return 99.0 if e == 0 else 10 * np.log10(255 ** 2 / e)
+
+
+def decode_all(seg_dir, segs, want):
+    """Decode every segment in order; keep only frames whose global index is
+    in `want` (memory). Returns ({idx: frame}, total decoded)."""
+    frames, i = {}, 0
+    for s in segs:
+        cap = cv2.VideoCapture(str(seg_dir / s["file"]))
+        n = 0
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            if i in want:
+                frames[i] = f
+            i += 1
+            n += 1
+        cap.release()
+        s["_decoded"] = n
+    return frames, i
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", required=True)
+    p.add_argument("--input", default=None,
+                   help="replay this clip (native size, 15 fps) instead of the default "
+                        "empty -> crowd -> empty input")
+    a = p.parse_args()
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    inp = out / "input.mp4"
+    if not inp.exists():
+        make_input(inp, a.input)
+
+    # ---- import the live node exactly as it runs, then isolate it --------
+    sys.path.insert(0, str(EDGE))
+    sys.path.insert(0, str(ROOT / "evaluation"))
+    import roi_recorder
+    import capture_stream as cs
+    from temporal_policy import state_output_fps, STATE_CRITICAL
+
+    Orig = roi_recorder.RoiSegmentRecorder
+    tee_ref = {}
+
+    class Tee(Orig):
+        def __init__(self, out_dir, **kw):
+            super().__init__(out_dir, **kw)
+            self.neutral = Orig(str(out / "rec_neutral" / Path(out_dir).name), offsets=NEUTRAL)
+            self.states, self.n, self.samples, self.box_counts, self.size_errors = [], 0, {}, [], 0
+            tee_ref["tee"] = self
+
+        def set_state(self, state, w, h, fps, gop):
+            self.states.append({"push_idx": self.n, "state": state, "w": w, "h": h,
+                                "fps": round(fps, 4), "gop": gop})
+            super().set_state(state, w, h, fps, gop)
+            self.neutral.set_state(state, w, h, fps, gop)
+
+        def push(self, frame, rois):
+            if frame.shape[1] != self.w or frame.shape[0] != self.h:
+                self.size_errors += 1
+            if self.n % SAMPLE_EVERY == 0:
+                self.samples[self.n] = (frame.copy(), [list(r["bbox"]) for r in rois], self.state)
+            self.box_counts.append(len(rois))
+            super().push(frame, rois)
+            self.neutral.push(frame, rois)
+            self.n += 1
+
+        def close(self, timeout=900):
+            super().close(timeout)
+            self.neutral.close(timeout)
+
+    roi_recorder.RoiSegmentRecorder = Tee
+
+    real_cv2 = cv2
+    reads = {"n": 0}
+
+    class FileCam:
+        def __init__(self, src):
+            self.cap = real_cv2.VideoCapture(str(src))
+
+        def isOpened(self):
+            return self.cap.isOpened()
+
+        def read(self):
+            ok, f = self.cap.read()
+            if not ok:
+                raise KeyboardInterrupt   # end of file -> node's own shutdown path
+            reads["n"] += 1
+            return ok, f
+
+        def get(self, prop):
+            return self.cap.get(prop)
+
+        def set(self, *x):
+            return self.cap.set(*x)
+
+        def release(self):
+            self.cap.release()
+
+    class CV2Proxy:
+        VideoCapture = FileCam
+
+        def __getattr__(self, name):
+            return getattr(real_cv2, name)
+
+    class PinnedDT(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 27, 14, 0, 0)
+
+    cs.cv2 = CV2Proxy()
+    cs.datetime = types.SimpleNamespace(datetime=PinnedDT, date=datetime.date,
+                                        timedelta=datetime.timedelta)
+    cs.EVENT_DIR = str(out / "events")
+    cs.control["RECORD_DIR"] = str(out / "rec_roi")
+    cs.control["model_path"] = str(ROOT / "models" / "yolov8n.pt")
+    for d in ("rec_roi", "rec_neutral", "events"):
+        if (out / d).exists():
+            raise SystemExit(f"{out / d} exists: use a fresh --out")
+
+    # count every live (UDP) encoder start: startup, state changes, bitrate retunes
+    starts = []
+    _orig_start = cs.codec_manager.start
+
+    def counting_start(*args, **kw):
+        starts.append(round(time.time(), 3))
+        return _orig_start(*args, **kw)
+
+    cs.codec_manager.start = counting_start
+
+    port, udp = free_port(), free_port(socket.SOCK_DGRAM)
+    httpd, stub = start_stub_server(port)
+    os.chdir(out)
+    t0 = time.time()
+    cs.main(f"http://127.0.0.1:{port}", str(inp), 15, None, "smoke", udp, True)
+    wall = time.time() - t0
+    httpd.shutdown()
+    tee = tee_ref["tee"]
+
+    # ---- verification ------------------------------------------------------
+    res = {"input": str(inp.relative_to(ROOT)), "frames_read": reads["n"], "wall_s": round(wall, 1),
+           "stub_server": stub, "pushed": tee.n, "push_size_mismatches": tee.size_errors,
+           "state_changes": tee.states, "recorder_errors": tee.errors + tee.neutral.errors,
+           "encoder_starts": len(starts), "state_change_count": len(tee.states) - 1,
+           "event_archives": sorted(os.listdir(out / "events")) if (out / "events").exists() else []}
+    arms = {}
+    for arm, d in (("roi", out / "rec_roi" / "smoke"), ("neutral", out / "rec_neutral" / "smoke")):
+        segs = sorted((json.loads(l) for l in (d / "segments.jsonl").read_text().splitlines()),
+                      key=lambda s: s["seq"])
+        frames, n_decoded = decode_all(d, segs, set(tee.samples))
+        expect_fps = {s: state_output_fps(15, s) for s in ("normal", "alert", "critical")}
+        # which pushes fall in which segment (segments are consecutive)
+        start, seg_checks = 0, []
+        for s in segs:
+            boxes = sum(tee.box_counts[start:start + s["frames"]])
+            seg_checks.append({
+                "seq": s["seq"], "state": s["state"], "frames": s["frames"],
+                "decoded_ok": s["_decoded"] == s["frames"],
+                "sha_ok": hashlib.sha256((d / s["file"]).read_bytes()).hexdigest() == s["sha256"],
+                "fps_ok": abs(s["fps"] - expect_fps[s["state"]]) < 1e-3,
+                "regions_ok": (not s["regions"]) if s["state"] == STATE_CRITICAL
+                else bool(s["regions"]) == (boxes > 0),
+                "size": s["size"], "bytes": s["bytes"]})
+            start += s["frames"]
+        # PSNR on sampled pushes
+        q = {}
+        for idx, (orig, boxes, state) in tee.samples.items():
+            if idx not in frames:
+                continue
+            dec = frames[idx]
+            if dec.shape != orig.shape:
+                q.setdefault(state, {}).setdefault("shape_mismatch", 0)
+                q[state]["shape_mismatch"] += 1
+                continue
+            m = np.zeros(orig.shape[:2], bool)
+            for x1, y1, x2, y2 in boxes:
+                m[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = True
+            st = q.setdefault(state, {"roi": [], "bg": [], "all": []})
+            r, b = psnr(orig, dec, m), psnr(orig, dec, ~m)
+            if r is not None:
+                st["roi"].append(r)
+            if b is not None:
+                st["bg"].append(b)
+            st["all"].append(psnr(orig, dec, np.ones_like(m)))
+        by_state = {}
+        for s in ("normal", "alert", "critical"):
+            ss = [c for c in seg_checks if c["state"] == s]
+            v = q.get(s, {})
+            by_state[s] = {"segments": len(ss), "frames": sum(c["frames"] for c in ss),
+                           "bytes": sum(c["bytes"] for c in ss),
+                           "sizes": sorted({tuple(c["size"]) for c in ss}),
+                           "roi_psnr": round(float(np.mean(v["roi"])), 3) if v.get("roi") else None,
+                           "bg_psnr": round(float(np.mean(v["bg"])), 3) if v.get("bg") else None,
+                           "psnr": round(float(np.mean(v["all"])), 3) if v.get("all") else None,
+                           "sampled_frames_with_roi": len(v.get("roi", []))}
+        arms[arm] = {
+            "segments": len(segs), "frames_in_segments": sum(s["frames"] for s in segs),
+            "frames_decoded": n_decoded,
+            "seq_contiguous": [s["seq"] for s in segs] == list(range(len(segs))),
+            "all_decoded_ok": all(c["decoded_ok"] for c in seg_checks),
+            "all_sha_ok": all(c["sha_ok"] for c in seg_checks),
+            "all_fps_ok": all(c["fps_ok"] for c in seg_checks),
+            "all_regions_ok": all(c["regions_ok"] for c in seg_checks),
+            "bytes": sum(c["bytes"] for c in seg_checks), "by_state": by_state,
+            "segments_detail": seg_checks}
+    res["arms"] = arms
+    r, n = arms["roi"], arms["neutral"]
+    res["checks"] = {
+        "accounting_roi": r["frames_in_segments"] == tee.n == r["frames_decoded"],
+        "accounting_neutral": n["frames_in_segments"] == tee.n == n["frames_decoded"],
+        "integrity": all(x[k] for x in (r, n) for k in ("seq_contiguous", "all_decoded_ok",
+                                                         "all_sha_ok", "all_fps_ok")),
+        "regions_policy": r["all_regions_ok"] and n["all_regions_ok"],
+        "no_recorder_errors": not res["recorder_errors"],
+        "no_push_size_mismatch": tee.size_errors == 0,
+        "states_visited": sorted({s["state"] for s in tee.states}),
+        # startup + one per state change + rate-limited bitrate retunes
+        "encoder_restarts_bounded": len(starts) <= 1 + (len(tee.states) - 1)
+        + int(wall // getattr(cs, "BITRATE_RESTART_MIN_S", 2.0)) + 1,
+    }
+    res["roi_vs_neutral"] = {
+        s: {"roi_psnr_gain_db": None if r["by_state"][s]["roi_psnr"] is None else
+            round(r["by_state"][s]["roi_psnr"] - n["by_state"][s]["roi_psnr"], 3),
+            "bg_psnr_delta_db": None if r["by_state"][s]["bg_psnr"] is None else
+            round(r["by_state"][s]["bg_psnr"] - n["by_state"][s]["bg_psnr"], 3),
+            "bytes_change_pct": None if not n["by_state"][s]["bytes"] else
+            round(100 * (r["by_state"][s]["bytes"] / n["by_state"][s]["bytes"] - 1), 2)}
+        for s in ("normal", "alert", "critical")}
+    res["roi_vs_neutral"]["total_bytes_change_pct"] = round(100 * (r["bytes"] / n["bytes"] - 1), 2)
+    (out / "summary.json").write_text(json.dumps(res, indent=1, default=list))
+    print(json.dumps({k: res[k] for k in ("frames_read", "pushed", "wall_s", "encoder_starts",
+                                          "state_change_count", "checks",
+                                          "roi_vs_neutral", "recorder_errors")}, indent=1))
+    ok = all(v for k, v in res["checks"].items() if k != "states_visited")
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

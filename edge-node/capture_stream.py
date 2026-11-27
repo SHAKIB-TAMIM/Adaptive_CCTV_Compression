@@ -137,11 +137,21 @@ class CodecManager:
         STATE_CRITICAL: {"gop_size": 10,  "keyint_min": 5},
     }
 
-    RES_CONFIG = {
+    RES_CONFIG = {               # legacy fixed sizes (set_resolution only)
         STATE_NORMAL:   (640, 480),
         STATE_ALERT:    (854, 480),
         STATE_CRITICAL: (1920, 1080),
     }
+    # W3/2.6: stored width per state; height follows the source aspect and
+    # the source is never upscaled (None = native, CRITICAL = full res)
+    STATE_WIDTH = {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: None}
+
+    @classmethod
+    def state_size(cls, state, src_w, src_h):
+        tw = cls.STATE_WIDTH.get(state)
+        if not tw or tw >= src_w:
+            return src_w, src_h
+        return tw, int(round(src_h * tw / src_w / 2)) * 2
 
     def __init__(self):
         self.process = None
@@ -208,12 +218,18 @@ class CodecManager:
         print(f"[CodecManager] Starting: {' '.join(cmd)}")
         self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def apply_state(self, state, native_fps):
+    def apply_state(self, state, native_fps, src_size=None):
         """W3: one encoder restart per state change applying resolution,
         output frame rate (native / integer stride) and a GOP defined in
-        seconds (NORMAL ~10 s background refresh with scenecut off)."""
+        seconds (NORMAL ~10 s background refresh with scenecut off).
+        src_size=(w, h) keeps the source aspect ratio and never upscales."""
         self.native_fps = native_fps
-        w, h = self.RES_CONFIG[state]
+        if src_size:
+            self.src_size = src_size
+        if getattr(self, "src_size", None):
+            w, h = self.state_size(state, *self.src_size)
+        else:
+            w, h = self.RES_CONFIG[state]
         fps = state_output_fps(native_fps, state)
         gop = state_gop(native_fps, state)
         x265 = "scenecut=0" if state == STATE_NORMAL else None
@@ -608,7 +624,14 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     codec_manager.current_codec = control['CODEC']
     codec_manager.current_bitrate = control['BITRATE']
     codec_manager.current_udp_port = udp_port
-    codec_manager.apply_state(STATE_NORMAL, target_fps)
+    codec_manager.apply_state(STATE_NORMAL, target_fps, src_size=(w, h))
+    # 2.6: optional encoder-native ROI recording of the stored stream
+    recorder = None
+    if control.get('RECORD_DIR'):
+        from roi_recorder import RoiSegmentRecorder
+        recorder = RoiSegmentRecorder(os.path.join(control['RECORD_DIR'], camera_id))
+        recorder.set_state(STATE_NORMAL, codec_manager.current_w, codec_manager.current_h,
+                           codec_manager.current_fps, codec_manager.current_gop)
 
     optimizer = AdaptiveRateAllocator(
         total_budget_kbps=control['BITRATE'],
@@ -718,6 +741,10 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # ── Adaptive GOP, resolution & stored frame rate on transition ──
             if surveillance_state != prev_state:
                 codec_manager.apply_state(surveillance_state, target_fps)
+                if recorder:
+                    recorder.set_state(surveillance_state, codec_manager.current_w,
+                                       codec_manager.current_h, codec_manager.current_fps,
+                                       codec_manager.current_gop)
 
             # Trigger actions on transition into CRITICAL
             if prev_state != STATE_CRITICAL and surveillance_state == STATE_CRITICAL:
@@ -803,6 +830,12 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # W3: stored stream is decimated per state; analysis is not.
             if storage_decimator.keep(surveillance_state):
                 codec_manager.write(out_frame.tobytes())
+                if recorder:
+                    sx, sy = out_w / w, out_h / h
+                    recorder.push(out_frame, [
+                        {"bbox": [int(r["bbox"][0] * sx), int(r["bbox"][1] * sy),
+                                  int(r["bbox"][2] * sx), int(r["bbox"][3] * sy)],
+                         "priority": r.get("priority", "low")} for r in rois])
 
             # Maintain rolling pre-event buffer (original full-res frames,
             # every analysed frame, bounded by PRE_EVENT_SECONDS)
@@ -904,6 +937,8 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     finally:
         cap.release()
         codec_manager.stop()
+        if recorder:
+            recorder.close()
         sio.disconnect()
 
 if __name__ == "__main__":
@@ -917,9 +952,14 @@ if __name__ == "__main__":
                         help="UDP port for H.265 stream (default: 1234)")
     parser.add_argument("--fps", type=int, default=TARGET_FPS)
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config profile")
+    parser.add_argument("--record-dir", type=str, default=None,
+                        help="2.6: also record the stored stream as encoder-native ROI "
+                             "segments (closed GOPs) under <dir>/<camera-id>/")
     parser.add_argument("--use-optimizer", action="store_true", default=True,
                         help="Enable Lagrangian RD optimizer (default: enabled)")
     parser.add_argument("--no-optimizer", dest="use_optimizer", action="store_false",
                         help="Disable optimizer, use heuristic STATE_COMPRESSION profiles")
     args = parser.parse_args()
+    if args.record_dir:
+        control['RECORD_DIR'] = args.record_dir
     main(args.server, args.cam, args.fps, args.config, args.camera_id, args.udp_port, args.use_optimizer)
