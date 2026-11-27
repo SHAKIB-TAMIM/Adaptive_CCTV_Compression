@@ -127,6 +127,17 @@ STATE_COMPRESSION = {
 PRE_EVENT_SECONDS  = 15   # seconds of frames to keep in the rolling pre-event buffer
 POST_EVENT_SECONDS = 10   # seconds of frames to save after a critical event
 
+# Live (UDP) encoder restarts. Every restart costs an ffmpeg start-up and an
+# I-frame. The optimizer rewrites control['BITRATE'] every frame with ~1 kbps
+# jitter, and restarting on every change re-spawned the encoder ~160 times in
+# 332 CRITICAL frames (task 2.6 live check, 2026-11-27). Optimizer-driven
+# restarts therefore need a material change and are rate-limited; operator
+# (dashboard) codec/bitrate changes still restart at once, and each state
+# change restarts once, already at the new state's bitrate.
+BITRATE_RESTART_FRAC  = 0.20   # restart only on a >20 % bitrate change ...
+BITRATE_RESTART_MIN_S = 2.0    # ... and at most once per 2 s
+_encoder_restart = {}          # {"requested": True} set by the dashboard handler
+
 # Directory where event archives are stored
 EVENT_DIR = os.path.join(os.path.dirname(__file__), "..", "server", "events")
 
@@ -351,9 +362,11 @@ def on_control(msg):
 
         if changed:
             print("[control] updated:", control)
-        
-        # If codec or bitrate changed from dashboard, we might want to restart ffmpeg
-        # We will handle restart_ffmpeg in the main loop instead if width/height is known
+
+        # codec/bitrate changed from the dashboard: the main loop restarts the
+        # encoder on its next frame, whatever the size of the change
+        if restart_ffmpeg:
+            _encoder_restart["requested"] = True
     except Exception as e:
         print("[control] parse error:", e)
 
@@ -594,6 +607,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     last_send = time.time()
     last_codec = control['CODEC']
     last_bitrate = control['BITRATE']
+    last_restart = time.monotonic()
     temporal_rois = []
     roi_ttl = 30  # Keep ROIs for 30 frames (~2s at 15fps) — prevents pulsing flicker
 
@@ -650,7 +664,15 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             frame_id += 1
 
             # ── Codec hot-swap (preserve adapted resolution & GOP) ──
-            if last_codec != control['CODEC'] or last_bitrate != control['BITRATE']:
+            # Operator changes restart at once; optimizer-driven bitrate
+            # changes only when material and rate-limited (see
+            # BITRATE_RESTART_FRAC). State changes restart in apply_state.
+            now_mono = time.monotonic()
+            operator_req = _encoder_restart.pop("requested", False)
+            material = (abs(control['BITRATE'] - last_bitrate)
+                        > BITRATE_RESTART_FRAC * max(last_bitrate, 1)
+                        and now_mono - last_restart >= BITRATE_RESTART_MIN_S)
+            if operator_req or last_codec != control['CODEC'] or material:
                 codec_manager.start(
                     codec_manager.current_w or w,
                     codec_manager.current_h or h,
@@ -659,8 +681,9 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     udp_port=udp_port,
                     x265_params=codec_manager.current_x265_params
                 )
-                last_codec  = control['CODEC']
+                last_codec   = control['CODEC']
                 last_bitrate = control['BITRATE']
+                last_restart = now_mono
 
             # ── Scene-change score (frame-to-frame diff) ──
             frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -738,9 +761,32 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             surveillance_state, prev_state = state_machine.step(risk)
             now_t = time.time()
 
+            # ── Risk-aware compression profile ──
+            # (computed before the state-change restart below, so a new
+            # state's encoder starts at that state's target bitrate)
+            if use_optimizer:
+                optimizer.update_budget(control['BITRATE'])
+                opt = optimizer.compute_allocation(rois, frame, surveillance_state)
+                eff_bg_scale = opt["bg_scale"]
+                eff_bg_quality = opt["bg_quality"]
+                eff_roi_quality = opt["roi_quality"]
+                control['BITRATE'] = int(opt["target_bitrate"])
+                if frame_id % 30 == 0:
+                    print(f"[optimizer] λ={opt['lambda']:.4f} bitrate={opt['target_bitrate']:.0f}kbps "
+                          f"bg_q={eff_bg_quality} bg_s={eff_bg_scale:.2f} roi_q={eff_roi_quality} "
+                          f"eff={opt['efficiency']:.2f} state={surveillance_state}")
+            else:
+                profile = STATE_COMPRESSION[surveillance_state]
+                eff_bg_scale    = profile["BG_SCALE"]    if profile["BG_SCALE"]    is not None else control['BG_SCALE']
+                eff_bg_quality  = profile["BG_QUALITY"]  if profile["BG_QUALITY"]  is not None else control['BG_QUALITY']
+                eff_roi_quality = profile["ROI_QUALITY"] if profile["ROI_QUALITY"] is not None else control['ROI_QUALITY']
+
             # ── Adaptive GOP, resolution & stored frame rate on transition ──
+            # One encoder restart per state change, at the new state's bitrate.
             if surveillance_state != prev_state:
+                codec_manager.current_bitrate = control['BITRATE']
                 codec_manager.apply_state(surveillance_state, target_fps)
+                last_bitrate, last_restart = control['BITRATE'], time.monotonic()
                 if recorder:
                     recorder.set_state(surveillance_state, codec_manager.current_w,
                                        codec_manager.current_h, codec_manager.current_fps,
@@ -795,24 +841,6 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                         print(f"[forensic-chain] manifest: {m['files']} files tip={m['tip'][:12]}...")
                     except Exception as e:
                         print(f"[forensic-chain] manifest failed: {e}")
-
-            # ── Risk-aware compression profile ──
-            if use_optimizer:
-                optimizer.update_budget(control['BITRATE'])
-                opt = optimizer.compute_allocation(rois, frame, surveillance_state)
-                eff_bg_scale = opt["bg_scale"]
-                eff_bg_quality = opt["bg_quality"]
-                eff_roi_quality = opt["roi_quality"]
-                control['BITRATE'] = int(opt["target_bitrate"])
-                if frame_id % 30 == 0:
-                    print(f"[optimizer] λ={opt['lambda']:.4f} bitrate={opt['target_bitrate']:.0f}kbps "
-                          f"bg_q={eff_bg_quality} bg_s={eff_bg_scale:.2f} roi_q={eff_roi_quality} "
-                          f"eff={opt['efficiency']:.2f} state={surveillance_state}")
-            else:
-                profile = STATE_COMPRESSION[surveillance_state]
-                eff_bg_scale    = profile["BG_SCALE"]    if profile["BG_SCALE"]    is not None else control['BG_SCALE']
-                eff_bg_quality  = profile["BG_QUALITY"]  if profile["BG_QUALITY"]  is not None else control['BG_QUALITY']
-                eff_roi_quality = profile["ROI_QUALITY"] if profile["ROI_QUALITY"] is not None else control['ROI_QUALITY']
 
             # ── Compose frame with effective parameters ──
             recon_frame = reconstruct_background_with_rois(
