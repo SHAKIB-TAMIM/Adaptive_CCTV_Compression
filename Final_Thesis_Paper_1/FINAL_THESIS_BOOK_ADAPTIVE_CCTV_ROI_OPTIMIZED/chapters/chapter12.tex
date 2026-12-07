@@ -1,0 +1,143 @@
+% Chapter: extended evaluation after the thesis (journal upgrade, 2026-11 to 2026-12).
+% Every number below is a row of docs/claims_matrix.md; the row is given in brackets, e.g. [C47].
+
+\section{Purpose and Protocol}
+\label{sec:ext_protocol}
+
+After the thesis work in Chapter~10, the system was extended and evaluated again for journal publication. The extension had two aims: to replace the weakest parts of the prototype, and to test the whole system against criteria fixed in advance. Three gates were written down before the main experiments:
+\begin{itemize}
+  \item \textbf{G1 (bandwidth):} at least a 40\% bitrate cut at matched ROI quality, with at most a 1-point mAP drop, on at least five of eight held-out scenes;
+  \item \textbf{G2 (storage):} at least a 70\% storage cut over 24 hours with every critical event kept;
+  \item \textbf{G3 (validity):} ROI, full-frame and background BD-rates valid on the held-out scenes.
+\end{itemize}
+The test set has eight static scenes: three CDnet-2014 sequences (highway, pedestrians, streetCornerAtNight), three UCF-Crime videos and the two static-camera clips used in this thesis (a person in daylight and a night scene, downscaled to 720~px wide). Each is split into a development segment and a later, disjoint test segment. All tuning used the development segments only. Per-scene results are summarised with a bootstrap confidence interval over scenes (10{,}000 resamples, seed 0) and an exact two-sided Wilcoxon signed-rank test. With eight scenes, the smallest attainable $p$ is 0.0078. Every number in this chapter comes from a row of the project's claims matrix (\epath{docs/claims_matrix.md}), and the row is given in brackets, e.g.\ [C47]. The matrix also names the evidence file and the script behind each row.
+
+\section{System Changes Since the Thesis}
+\label{sec:ext_changes}
+
+\begin{enumerate}
+  \item \textbf{Encoder-native ROI quantisation.} Regions are passed to x265 or x264 through FFmpeg's \texttt{addroi} filter as quantiser offsets: $q_h$ inside regions and $q_b$ on the background. Any standard decoder plays the result. The two candidates fixed on the development segments are the \emph{balanced} offsets $(q_h, q_b) = (-0.05, +0.05)$ and the \emph{aggressive} offsets $(-0.05, +0.15)$.
+  \item \textbf{Analysis decoupled from storage.} Scene analysis (detection, motion and risk) always runs at the full frame rate. Only the stored stream follows the risk state: 640~px wide with a 10~s GOP in NORMAL, 854~px with a 2~s GOP in ALERT, and native resolution with a 0.67~s GOP in CRITICAL.
+  \item \textbf{Video event archives.} Each critical onset now writes one H.264 clip (15~s before and 10~s after the onset) instead of per-frame JPEGs. A frame list stores each frame's hash and a 1{,}024-byte perceptual signature (the 32$\times$32 block-mean luma), and a hash-chained manifest seals the archive.
+  \item \textbf{Two-tier verification.} An archive is checked first byte for byte (SHA-256) and then by content: its frames are decoded, aligned to the recorded signatures, and every cell is compared after fitting a global gain and offset. The content threshold $\tau = 31$ luma levels was fixed on the development archives [C50].
+  \item \textbf{Shared node modules.} The single-camera node and the multi-camera manager now share the same risk model, temporal policy, archive writer and signature code, so both behave identically.
+\end{enumerate}
+
+\section{ROI Coding on Held-Out Static Scenes}
+\label{sec:ext_roi}
+
+Table~\ref{tab:ext_roi} and Figure~\ref{fig:ext_roi} give the held-out results. With the balanced offsets, the ROI BD-rate against uniform encoding is $-31.15\%$ (95\% CI $[-39.7, -22.6]$) and negative on all eight scenes ($p = 0.0078$). The full frame is also cheaper ($-10.28\%$), and the background stays within its interval of zero [C47]. The aggressive offsets raise the ROI saving to $-37.08\%$, at a full-frame cost of $+7.14\%$ and a background cost of $+21.39\%$. All BD-rates are valid on 8/8 scenes, so the validity gate G3 passes [C32]. A long GOP alone (10~s, no scene cuts) lowers the full-frame BD-rate of static scenes by 5.6 to 21.3\% [C24].
+
+\begin{table}[!htbp]
+\centering
+\caption{ROI coding on the eight held-out static scenes. BD-rate against uniform encoding (mean over valid scenes, 95\% bootstrap CI); cut = bitrate saving at exactly the ROI quality of uniform CRF~28; detection loss = scenes with a significant Faster R-CNN AP drop [C33, C35, C38, C39, C47, C48].}
+\label{tab:ext_roi}
+\small
+\begin{tabular}{lccccc}
+\hline
+Arm & ROI BD (\%) & Full BD (\%) & BG BD (\%) & Cut (\%) & Det.\ loss \\
+\hline
+Balanced offsets & $-31.15$ $[-39.7, -22.6]$ & $-10.28$ & $-3.99$ & 32.9 & 0/8 \\
+Aggressive offsets & $-37.08$ $[-47.7, -26.0]$ & $+7.14$ & $+21.39$ & 38.3 & 1/8 \\
+Thesis allocator & $-17.45$ (3/8 valid) & $+83.37$ & $+113.07$ & -- & 2/8 \\
+Composite archive & $-32.97$ (7/8 valid) & n/a & n/a & -- & 5/7 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{fig_ext_roi.pdf}
+\caption{(a) ROI BD-rate against uniform encoding on each held-out scene, with the mean and its 95\% bootstrap CI [C47]. (b) Bitrate cut at exactly the ROI quality of uniform CRF~28 against the share of the frame covered by regions; the dashed line is the 40\% asked by G1 [C33, C34].}
+\label{fig:ext_roi}
+\end{figure}
+
+\paragraph{The bandwidth gate G1 fails.} One scene passes with the balanced offsets and none with the aggressive ones, while five were required [C33]. At exactly matched ROI quality the mean cut is 32.9\% (balanced) and 38.3\% (aggressive), and 40\% is reached on three and four scenes. The cut is bounded by how much of the frame the regions leave to the background. Its rank correlation with ROI coverage is $\rho = -0.71$ ($p = 0.047$) for the balanced offsets and $-0.93$ ($p = 0.001$) for the aggressive ones, and 40\% is reached only where the regions cover at most about 20\% of the frame [C34]. In sparse and night scenes a second limit appears: objects that the detector misses are coded as background. This happens to 48 of the 90 reference objects at night and 7 of 14 on the street corner [C37]. The detection criterion does not decide the verdict, because the rate criterion alone fails. A 20-frame mAP could not resolve one point anyway: one instance of the rarest class moves the mAP by a median of 16.7 points [C36].
+
+\paragraph{The thesis allocator is dominated.} Offsets derived from the Lagrangian-inspired allocator of Chapter~3 saturate. Compared with them, the fixed balanced offsets are 93.65 points lower in full-frame BD-rate on all eight scenes ($p = 0.0078$) and 117.05 points lower in background BD-rate [C48]. A composite that pastes live regions onto a cached background saves almost as much ROI rate, but it erases whatever the detector misses and loses detection on five of seven scenes. It suits only an archival tier [C38].
+
+\paragraph{Worst case.} On the moving-camera clip of Phase~4 (motion\_only, classified as moving with a median global shift of 5.13~px), the balanced offsets still lower the ROI BD-rate, by $-16.51\%$ instead of $-31.15\%$ on static scenes, but the full frame costs $+6.95\%$ and the background $+25.70\%$. At matched ROI quality the cut is 17.53\% [C23, C53]. Encoder-native ROI coding is therefore a static-camera method, which is why the node first checks whether its camera is static.
+
+\section{State-Driven Storage}
+\label{sec:ext_storage}
+
+\paragraph{Event recall.} Replaying the live logic on eleven clips at a day and a night hour, the decoupled design recalls 65 of 65 reference critical events with no onset delay. Slowing the whole loop in quiet scenes, as the thesis prototype did, recalls 59, and letting analysis follow the stored rate recalls 42 [C27]. The pre- and post-event windows are complete at the full frame rate in 65 of 65 cases [C28].
+
+\paragraph{Live node.} On the real node, the stored stream is written as closed-GOP segments with ROI regions from the node's own detections. All integrity checks pass, and a re-run reproduces 178 of 178 segment hashes bit for bit [C40]. Against a twin recorder with neutral offsets on the same frames, NORMAL raises ROI quality by 1.07~dB at 15.0\% fewer bytes and ALERT by 1.18~dB at 13.2\% more bytes. An empty scene in NORMAL takes 48.0\% fewer bytes [C41].
+
+\paragraph{Multi-hour storage.} On the MEVA corridor camera (44 clips, 3.65~h, 73 critical onsets per hour; storage measured on 16 clips, 1.31~h), the state-driven stored stream with the tuned policy is 63.7\% smaller than uniform recording (95\% CI 49.3--75.7) [C58]. This counts the continuous stream only. The event archives change the picture (Figure~\ref{fig:ext_storage}). As per-frame JPEGs, one event cost 116.5~MB on the corridor and 300.2~MB in the 1080p gym. As one H.264 clip it costs 11.5 and 13.9~MB, 10.1 and 21.6 times less [C44]. Even so, each critical onset per hour costs 5.0\% of the corridor's uniform storage. At 68.6 onsets per hour the archives alone exceed uniform recording, and the total is 282\% \emph{more} than uniform [C46]. The recorder stores less than uniform recording only below 12.6 onsets per hour on the corridor and 5.0 in the gym [C57]. The storage gate G2 is therefore not met with the hand-set risk rule. The cause is not compression: the rule declares a critical event whenever about two people are present.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{fig_ext_storage.pdf}
+\caption{Storage cut against uniform recording when each critical onset adds one 25~s H.264 event archive, as a function of the onset rate (tuned policy). Lines: measured continuous-stream cut minus measured archive cost per onset; markers: the measured MEVA clips with 95\% CIs [C44, C46, C57]. The dotted line marks the 70\% asked by G2.}
+\label{fig:ext_storage}
+\end{figure}
+
+\section{Verifiable Event Evidence}
+\label{sec:ext_evidence}
+
+Chapter~10 showed exact-byte tamper evidence: 5 of 5 direct tampering cases detected. Exact bytes, however, also flag every benign re-encode, so an archive that was legitimately transcoded could no longer be verified. The content tier closes this gap. One archive was built for each development and test segment of the eight scenes (300 frames each), and the test archives were attacked with ten benign transforms and eleven kinds of tampering, after the threshold was fixed on the development archives [C50]. Table~\ref{tab:ext_forensics} and Figure~\ref{fig:ext_forensics} summarise the results.
+
+\begin{table}[!htbp]
+\centering
+\caption{Two-tier verification on the held-out archives (8 scenes, 179 attacked archives) [C51, C52].}
+\label{tab:ext_forensics}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.36\textwidth}>{\raggedright\arraybackslash}X}
+\hline
+Case & Result \\
+\hline
+Benign (copy, remux, x264 CRF 23/30/35, x265, VP9, AV1, MJPEG, half size) & 80/80 verified as intact; 0 flagged frames of 23{,}800; worst residual 23.1 $< \tau = 31$ \\
+Tampering (boxes, inpainting, deletion, insertion, reordering, splicing, freeze, metadata) & all 96 perceptible cases detected; frame precision 1.0 for every type \\
+Not detected & 3 imperceptible edits (a freeze in a static scene; 0.25\% and 0.5\% boxes on a dark area) \\
+SHA-256 tier alone & fails every case except the unmodified copy, benign or not \\
+Cost & 3.0~s per 300-frame archive; 1{,}024 bytes of signature per frame \\
+\hline
+\end{tabularx}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\textwidth]{fig_ext_forensics.pdf}
+\caption{(a) Worst content residual over the eight test archives for each benign transform, against the threshold $\tau = 31$ fixed on the development archives [C50]. (b) Black boxes of growing size: share of archives judged tampered and share of tampered frames located [C51, C52].}
+\label{fig:ext_forensics}
+\end{figure}
+
+Deleted and inserted frames are located at their exact positions in all cases but one: a deletion inside a static stretch, where the deleted frames are identical to their neighbours [C52]. As in the thesis, this establishes integrity behaviour, not legal admissibility.
+
+\section{Ablations}
+\label{sec:ext_ablation}
+
+\begin{table}[!htbp]
+\centering
+\caption{Ablations of the extended system.}
+\label{tab:ext_ablation}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.36\textwidth}>{\raggedright\arraybackslash}X}
+\hline
+Component removed or changed & Effect \\
+\hline
+Risk states (stored rate per state vs uniform) & NORMAL is stored at 0.252--0.418$\times$ the uniform rate, ALERT at 0.878--1.043$\times$, CRITICAL at 1.148--1.695$\times$ [C54] \\
+Decoupling analysis from storage & 65/65 events recalled when decoupled, 42/65 when analysis follows the stored rate [C27, C55] \\
+Allocator instead of fixed offsets & $+93.65$ points full-frame BD-rate on 8/8 scenes ($p = 0.0078$) [C48] \\
+ROI time-to-live & without it the state changes 46 times more often (623.73 vs 13.61 changes per minute), critical onsets are 74 times more frequent, and 31 of 65 events are recalled [C49] \\
+State hysteresis & without it 14.21 instead of 13.61 changes per minute; onsets and recall unchanged [C49] \\
+QP offsets (9 sets on development segments) & ROI BD-rate from $-23.34\%$ to $-34.82\%$; full frame from $-12.23\%$ to $+87.31\%$ [C56] \\
+\hline
+\end{tabularx}
+\end{table}
+
+\section{Gate Decision and Open Items}
+\label{sec:ext_gates}
+
+G1 fails, for the measurable reason of ROI coverage. G2 is not met, because the hand-set risk rule fires too often. G3 passes. The journal manuscript is therefore framed as a systems, evidence-integrity and evaluation-methodology contribution: a CPU-only recorder whose components are measured on held-out data, including where they fall short, rather than a bandwidth claim.
+
+The following items were still running or waiting when this chapter was written. Their results go into the journal manuscript:
+\begin{itemize}
+  \item the two pre-registered baselines, naive detection boxes (B) and a fixed activity zone (C), on the held-out scenes, with their detection loss;
+  \item the real-time benchmark on the idle machine: per-stage time per frame, frame rate at 1080p, 720p and 360$\times$240, and one to four cameras through the multi-camera node;
+  \item the codec matrix with x264, and the Faster R-CNN mAP on 100 frames per segment, which can resolve a 1-point margin;
+  \item calibration of the risk rule on UCF-Crime features, followed by a MEVA re-run with the calibrated rule, the route to G2;
+  \item energy per state (it needs root read access to the RAPL counters), more scenes (CDnet, VIRAT), and our own multi-hour recordings, the only route to a 24-hour storage figure.
+\end{itemize}
