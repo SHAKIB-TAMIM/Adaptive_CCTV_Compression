@@ -77,6 +77,8 @@ SCENES = {
     "night":        (TC / "night.mp4", "scale=720:-2:flags=area", (0, 150), (300, 607)),
 }
 CRFS = [20, 24, 28, 32, 36, 40]
+CODEC = "libx265"        # --codec: libx265 (G1 / baselines) or libx264 (codec matrix, 3.8)
+MAP_FRAMES = 20          # --map-frames: frames per segment for the Faster R-CNN mAP (4.1: 100)
 GRID_QH = [-0.05, -0.10, -0.20]
 GRID_QBG = [0.0, 0.05, 0.15]
 COLOR = ["-colorspace", "bt709", "-color_primaries", "bt709",
@@ -329,12 +331,16 @@ def encode(arm, src, cache, dst, crf):
                        + COLOR + [str(dst)], check=True)
         return
     if arm == "A0-uniform" or arm == "S1-longgop":
-        x265 = "log-level=error" + ("" if arm == "A0-uniform" else ":scenecut=0:open-gop=0")
         g = 60 if arm == "A0-uniform" else 300
+        if CODEC == "libx265":
+            x265 = "log-level=error" + ("" if arm == "A0-uniform" else ":scenecut=0:open-gop=0")
+            extra = ["-x265-params", x265]
+        else:                                   # libx264: scene-cut off for the long GOP
+            extra = [] if arm == "A0-uniform" else ["-sc_threshold", "0"]
         subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
-                        "-an", "-c:v", "libx265", "-preset", "medium", "-crf", str(crf),
-                        "-g", str(g), "-keyint_min", str(g // 2), "-pix_fmt", "yuv420p",
-                        "-x265-params", x265] + COLOR + [str(dst)], check=True)
+                        "-an", "-c:v", CODEC, "-preset", "medium", "-crf", str(crf),
+                        "-g", str(g), "-keyint_min", str(g // 2), "-pix_fmt", "yuv420p"]
+                       + extra + COLOR + [str(dst)], check=True)
         return
     if arm.startswith("S5-allocator"):
         q_bg = float(arm.split("qbg")[1].rstrip("]"))
@@ -354,7 +360,7 @@ def encode(arm, src, cache, dst, crf):
         elif arm.startswith("C-center"):
             cache = derived_cache(cache, "center")
     import native_roi_encoder as nre
-    ns = Namespace(source=str(src), cache=str(cache), output=str(dst), codec="libx265",
+    ns = Namespace(source=str(src), cache=str(cache), output=str(dst), codec=CODEC,
                    bitrate=0, crf=crf, preset="medium", gop=300, mode="graph",
                    roi_window=15, bg_when_empty=True, max_regions=8, pad=8, min_size=64,
                    order="roi_first", auto_static=False, workdir=None, keep_chunks=False,
@@ -468,7 +474,7 @@ def g1_verdict(out, ref_crf=28):
         enc = lambda r: out / "encodes" / "test" / (
             f"{sc}__{r['arm'].replace('[', '_').replace(']', '').replace(',', '_')}"
             f"__crf{r['crf']}.mp4")
-        m_ref = im.evaluate(src, enc(ref), out / "frcnn", n)
+        m_ref = im.evaluate(src, enc(ref), out / "frcnn", n, k=MAP_FRAMES)
         for arm in sorted({r["arm"] for r in rows if r["scene"] == sc} - {"A0-uniform"}):
             cand = [r for r in rows if r["scene"] == sc and r["arm"] == arm
                     and r["roi_psnr"] != "" and r["roi_psnr"] >= ref["roi_psnr"]]
@@ -476,7 +482,7 @@ def g1_verdict(out, ref_crf=28):
                 res.append({"scene": sc, "arm": arm, "matched": False})
                 continue
             best = min(cand, key=lambda r: r["kbps"])
-            m = im.evaluate(src, enc(best), out / "frcnn", n)
+            m = im.evaluate(src, enc(best), out / "frcnn", n, k=MAP_FRAMES)
             cut = 100 * (1 - best["kbps"] / ref["kbps"])
             # secondary: method rate at EXACTLY the reference ROI-PSNR, by
             # log-rate linear interpolation between bracketing ladder points
@@ -534,9 +540,13 @@ def main():
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--qh", type=float, default=None)
     p.add_argument("--qbg", type=float, default=None)
+    p.add_argument("--codec", default="libx265", choices=["libx265", "libx264"])
+    p.add_argument("--map-frames", type=int, default=20)
     p.add_argument("--arms", default=None,
                    help="';'-separated arm list overriding the stage's default")
     a = p.parse_args()
+    global CODEC, MAP_FRAMES
+    CODEC, MAP_FRAMES = a.codec, a.map_frames
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.stage == "map":
