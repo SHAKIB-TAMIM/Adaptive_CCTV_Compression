@@ -20,7 +20,7 @@
 \subsection{ROI coding on static scenes}
 \label{sec:exp_roi}
 
-Table~\ref{tab:roi} summarises the held-out results. With the balanced offsets ($q_h = -0.05$, $q_b = +0.05$), the ROI BD-rate is $-31.15$\,\% (95\,\% CI $[-39.7, -22.6]$), negative on all eight scenes ($p = 0.0078$); the full frame is also cheaper than uniform ($-10.3$\,\%, CI $[-20.5, -1.8]$, $p = 0.055$) and the background is unchanged within its interval (C47). The aggressive offsets ($q_b = +0.15$) buy a larger ROI gain ($-37.1$\,\%) at a full-frame cost of $+7.1$\,\% and a background cost of $+21.4$\,\%. BD-rates are valid on 8/8 scenes for both candidates, the validity gate G3 (C32). The long GOP alone, on static scenes, lowers the full-frame BD-rate by 5.6 to 21.3\,\% (C24).
+Table~\ref{tab:roi} summarises the held-out results and Fig.~\ref{fig:roi}a shows them per scene. With the balanced offsets ($q_h = -0.05$, $q_b = +0.05$), the ROI BD-rate is $-31.15$\,\% (95\,\% CI $[-39.7, -22.6]$), negative on all eight scenes ($p = 0.0078$); the full frame is also cheaper than uniform ($-10.3$\,\%, CI $[-20.5, -1.8]$, $p = 0.055$) and the background is unchanged within its interval (C47). The aggressive offsets ($q_b = +0.15$) buy a larger ROI gain ($-37.1$\,\%) at a full-frame cost of $+7.1$\,\% and a background cost of $+21.4$\,\%. BD-rates are valid on 8/8 scenes for both candidates, the validity gate G3 (C32). The long GOP alone, on static scenes, lowers the full-frame BD-rate by 5.6 to 21.3\,\% (C24).
 
 \begin{table}[t]
 \centering
@@ -40,7 +40,14 @@ Baseline C (fixed zone) & \pending{3.7} & & & & \\
 \end{tabular}}
 \end{table}
 
-\paragraph{The bandwidth gate fails, for a measurable reason.} The pre-registered bandwidth gate G1 asked for a 40\,\% cut at matched ROI quality with at most a 1-point mAP drop on at least five scenes. It is not met: one scene passes with the balanced offsets and none with the aggressive ones (C33). At exactly matched ROI quality the mean cut is 32.9\,\% and 38.3\,\%, and it reaches 40\,\% on three and four scenes. The cut is bounded by how much of the frame the regions leave to the background: its rank correlation with the ROI area is $\rho = -0.71$ ($p = 0.047$) and $-0.93$ ($p = 0.001$), and 40\,\% is reached only where the regions cover at most about 20\,\% of the frame (C34). In sparse and night scenes a second limit appears: objects that the region detector misses are coded as background, which is the case for 48 of the 90 reference objects at night and 7 of 14 on the street corner (C37). The verdict does not hinge on the detection criterion, which a 20-frame mAP could not resolve to one point anyway (C36): the rate criterion alone fails. With the balanced offsets no scene shows a significant detection loss; the aggressive offsets lose detection at night (C35).
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_roi.pdf}
+\caption{(a) ROI BD-rate against uniform encoding on each held-out scene, with the mean and its 95\,\% bootstrap CI (C47). (b) Bitrate cut at exactly the ROI quality of uniform CRF~28 against the share of the frame covered by regions; the dashed line is the 40\,\% asked by G1 (C33, C34).}
+\label{fig:roi}
+\end{figure}
+
+\paragraph{The bandwidth gate fails, for a measurable reason.} The pre-registered bandwidth gate G1 asked for a 40\,\% cut at matched ROI quality with at most a 1-point mAP drop on at least five scenes. It is not met: one scene passes with the balanced offsets and none with the aggressive ones (C33). At exactly matched ROI quality the mean cut is 32.9\,\% and 38.3\,\%, and it reaches 40\,\% on three and four scenes. The cut is bounded by how much of the frame the regions leave to the background: its rank correlation with the ROI area is $\rho = -0.71$ ($p = 0.047$) and $-0.93$ ($p = 0.001$), and 40\,\% is reached only where the regions cover at most about 20\,\% of the frame (C34; Fig.~\ref{fig:roi}b). In sparse and night scenes a second limit appears: objects that the region detector misses are coded as background, which is the case for 48 of the 90 reference objects at night and 7 of 14 on the street corner (C37). The verdict does not hinge on the detection criterion, which a 20-frame mAP could not resolve to one point anyway (C36): the rate criterion alone fails. With the balanced offsets no scene shows a significant detection loss; the aggressive offsets lose detection at night (C35).
 
 \paragraph{Alternatives.} Offsets derived from a Lagrangian rate allocator saturate and are dominated by the fixed offsets: $-93.7$ points of full-frame BD-rate in favour of the fixed offsets on all eight scenes ($p = 0.0078$; C39, C48). A composite that pastes live regions onto a cached background reaches $-33.0$\,\% ROI BD-rate but erases whatever the detector misses, losing detection on five of seven scenes (C38); it is suitable only as an archival tier. \pending{Baselines B and C (pre-registered; tuned on development segments with the same budget as the proposed offsets): BD vs uniform and vs long GOP only, matched-quality cut, detection loss.}
 
@@ -51,12 +58,19 @@ Baseline C (fixed zone) & \pending{3.7} & & & & \\
 
 \paragraph{Live node.} On the real node, the stored stream is written as closed-GOP segments with encoder-native ROI from the node's own detections; all integrity checks pass and the segments are bit-reproducible (178 of 178 hashes on a re-run; C40). Against a twin recorder with neutral offsets on the same frames, NORMAL raises ROI quality by 1.07~dB at 15\,\% fewer bytes and ALERT by 1.18~dB at 13\,\% more bytes; an empty scene in NORMAL costs 48\,\% fewer bytes (C41).
 
-\paragraph{Multi-hour storage.} On the MEVA corridor (3.65~h, 68.6 critical onsets per hour), the state-driven stored stream with the tuned policy is 63.7\,\% smaller than uniform recording (95\,\% CI 49.3--75.7), and 81--97\,\% smaller in the quiet late-afternoon hours. This figure counts the continuous stream only. Counting the event evidence changes the picture (C44, C46): as per-frame JPEGs, each event cost 116.5~MB (corridor) and 300.2~MB (gym, 1080p), which made the recorder store 4 to 35 times more than uniform recording. Written as one H.264 clip per event, an event costs 11.5 and 13.9~MB, 10.1 and 21.6 times less, at 41.7 and 40.2~dB to the source. Even so, each critical onset per hour costs 5.0\,\% of the corridor's uniform storage, so at 68.6 onsets per hour the archives alone exceed it, and the total is 282\,\% \emph{more} than uniform recording. The storage gate G2 (70\,\% over 24 hours with all critical events) is therefore not met with the shipped risk rule, and the reason is not compression: the rule fires a critical event whenever about two people are present. Section~\ref{sec:discussion} returns to this.
+\paragraph{Multi-hour storage.} On the MEVA corridor (3.65~h analysed, 73 critical onsets per hour; storage measured on 16 clips, 1.31~h, 68.6 onsets per hour), the state-driven stored stream with the tuned policy is 63.7\,\% smaller than uniform recording (95\,\% CI 49.3--75.7; C58), and 81--97\,\% smaller in the quiet late-afternoon hours (four storage clips; the 97\,\% rests on one). This figure counts the continuous stream only. Counting the event evidence changes the picture (C44, C46): as per-frame JPEGs, each event cost 116.5~MB (corridor) and 300.2~MB (gym, 1080p), which made the recorder store 4 to 35 times more than uniform recording. Written as one H.264 clip per event, an event costs 11.5 and 13.9~MB, 10.1 and 21.6 times less, at 41.7 and 40.2~dB to the source. Even so, each critical onset per hour costs 5.0\,\% of the corridor's uniform storage, so at 68.6 onsets per hour the archives alone exceed it, and the total is 282\,\% \emph{more} than uniform recording. The recorder stores less than uniform recording only below 12.6 onsets per hour on the corridor and 5.0 in the gym (Fig.~\ref{fig:storage}; C57). The storage gate G2 (70\,\% over 24 hours with all critical events) is therefore not met with the shipped risk rule, and the reason is not compression: the rule fires a critical event whenever about two people are present. Section~\ref{sec:discussion} returns to this.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.68\textwidth]{figures/fig_storage.pdf}
+\caption{Storage cut of the state-driven recorder against uniform recording when each critical onset adds one 25\,s H.264 event archive, as a function of the onset rate (tuned policy). Lines: the measured continuous-stream cut minus the measured archive cost per onset; markers: the measured MEVA clips with 95\,\% CIs (C44, C46, C57). The dotted line marks the 70\,\% asked by G2.}
+\label{fig:storage}
+\end{figure}
 
 \subsection{Evidence verification}
 \label{sec:exp_forensics}
 
-We built one event archive for each development and test segment of the eight scenes (300 frames each) and attacked the test archives with ten benign transforms and eleven kinds of tampering, after fixing the content threshold on the development archives ($\tau = 31$ luma levels, the worst benign residual plus two; C50). Results are in Table~\ref{tab:forensics}. All 80 benign copies verify as content intact, with no flagged frame among 23,800, including x264 at CRF~35, AV1, VP9, MJPEG and a half-size rescale; the worst benign residual is 23.1 levels. All 96 perceptible tampering cases are detected, with a frame precision of 1.0 for every kind; deleted and inserted frames are located at their exact positions except once, inside a static stretch where the deleted frames are indistinguishable from their neighbours. The three tampering cases reported as intact change no cell beyond the threshold even before re-encoding: a freeze in a static scene and two black boxes of 0.25\,\% and 0.5\,\% of the frame over an already dark area. The SHA-256 tier alone fails every case except the unmodified copy, benign or malicious alike (C51, C52). Verification takes 3.0~s per 300-frame archive on average, and the signatures add 1,024 bytes per frame.
+We built one event archive for each development and test segment of the eight scenes (300 frames each) and attacked the test archives with ten benign transforms and eleven kinds of tampering, after fixing the content threshold on the development archives ($\tau = 31$ luma levels, the worst benign residual plus two; C50). Results are in Table~\ref{tab:forensics} and Fig.~\ref{fig:forensics}. All 80 benign copies verify as content intact, with no flagged frame among 23,800, including x264 at CRF~35, AV1, VP9, MJPEG and a half-size rescale; the worst benign residual is 23.1 levels. All 96 perceptible tampering cases are detected, with a frame precision of 1.0 for every kind; deleted and inserted frames are located at their exact positions except once, inside a static stretch where the deleted frames are indistinguishable from their neighbours. The three tampering cases reported as intact change no cell beyond the threshold even before re-encoding: a freeze in a static scene and two black boxes of 0.25\,\% and 0.5\,\% of the frame over an already dark area. The SHA-256 tier alone fails every case except the unmodified copy, benign or malicious alike (C51, C52). Verification takes 3.0~s per 300-frame archive on average, and the signatures add 1,024 bytes per frame.
 
 \begin{table}[t]
 \centering
@@ -77,6 +91,13 @@ Metadata edited (\texttt{frames.jsonl}, \texttt{event.json}) & 16/16 & -- \\
 \bottomrule
 \end{tabular}}
 \end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_forensics.pdf}
+\caption{(a) Worst content residual over the eight test archives for each benign transform (the plain copy: 4.0), against the threshold $\tau = 31$ fixed on the development archives (C50). (b) Black boxes of growing size: share of the eight archives judged tampered and share of the tampered frames located (C51).}
+\label{fig:forensics}
+\end{figure}
 
 \subsection{Ablations}
 \label{sec:exp_ablation}

@@ -9,6 +9,32 @@ Written 2026-12-07 from `TASK.md`: 35 unfinished tasks, 13 in progress and 22 no
 - **Prepared:** 4.4–4.6 (`evaluation/node_benchmark.py`, needs an idle machine; RAPL energy needs root read access).
 - **Still running:** baselines (DEV 506/576 → TEST → detection loss), UCF features (72/200), G299 waiting.
 
+## Status 2026-12-07 17:21
+
+- **Done since 13:00:** 5.1, 5.2 (C54, C55); 6.6 figures (three, from evidence files; C57); 6.8 audit script (287 numbers, all traced or accepted; fixed the corridor-hours wording, added C58); 6.10 cover letter draft; thesis book: new Chapter 11 "Extended evaluation after the thesis", conclusion and abstract updated, PDF rebuilt (87 pages).
+- **Running (automatic, resumed after the 15:23 reboot):** baselines TEST (then detection loss) → benchmark → codec matrix x264 → 100-frame mAP; UCF features 106/200 → G299 after UCF.
+- **Then me:** write up 3.6/3.7/5.3/4.2/4.3, 4.4/4.6, 3.8, 4.1 into the paper and Chapter 11; rerun `make_paper_figures.py` and `audit_paper_numbers.py`; recompile both PDFs.
+
+## Execution plan, 2026-12-07 13:00 (13 in progress + 15 not started)
+
+| Task | Action | Owner / when |
+|---|---|---|
+| 3.6 / 3.7 / 5.3 / 4.2 / 4.3 | baselines TEST + detection loss (running) → stats vs A0 and vs S1 → write-up; 5.3 = S3 vs S1 (same GOP) | automatic → me |
+| 4.4 / 4.6 | `node_benchmark.py` runs on the idle machine right after the baselines (pauses UCF, ~6 min) → write-up | automatic → me |
+| 3.8 | codec matrix: the G1 arms with libx264 on the 8 TEST scenes, queued after the benchmark; AV1 cannot carry ROI side data in FFmpeg 6.1 (libsvtav1), so AV1 is not a method arm | queued |
+| 4.1 | Faster R-CNN on 100 frames per segment at the matched points (S3 vs uniform), queued after 3.8 | queued |
+| 5.1 / 5.2 | analyse existing evidence: states off = uniform stored stream vs W3 (MEVA); temporal adaptation of analysis on vs off (C27), of storage via per-state rates (C29) | now |
+| 5.6 | QP-offset grid (G1 DEV, 9 sets) and GOP length (C24) now; risk-threshold sweep with 3.5 | now + 3.5 |
+| 6.6 | figures from evidence files | now |
+| 6.8 | scripted audit: every number in the paper traced to the claims matrix | now |
+| 6.10 | cover letter draft now; Springer template needs a download (your OK); submission is yours | now + you |
+| Thesis book | new chapter with the post-thesis work + rebuilt PDF | now |
+| 3.5 / 2.14 / G2 / 6.3 | UCF features (running) → calibration → MEVA re-run with the calibrated rule | ~2 days, network |
+| 3.1 / 3.2 | CDnet / VIRAT downloads | after 3.5 + MEVA, network |
+| 3.3 / 6.9 | your recordings; supervisor review | you |
+| 4.5 | RAPL energy needs root read access; CPU-seconds per frame from 4.4 meanwhile | you |
+| 3.4 / 6.2 / 6.7 | manifest done for the current set; verify 11 bib entries; release tag at submission | me, at submission |
+
 ## Wave 0: running now (automatic)
 
 | Task | Job | Done when | Time left (2026-12-07 10:00) |
