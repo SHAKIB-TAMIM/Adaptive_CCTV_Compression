@@ -1,0 +1,15 @@
+dataset,sequence,path,status,codec,width,height,fps,frames,duration_s,bytes,sha256
+cdnet2014,baseline/highway,experiments/phase2_w2w3_20261116/sources/cdnet_highway.mp4,local,h264,320,240,30.0,1700,56.67,64114475,213a84e4cb6d219a8701555b847074bceaec5c6824473010b00fae5fe8cbf4de
+cdnet2014,baseline/pedestrians,experiments/phase2_w2w3_20261116/sources/cdnet_pedestrians.mp4,local,h264,360,240,30.0,1099,36.63,32700197,64744d739601a249c46adf52c8e77aec277dab125f3da7e01e3a38c4ea32c0f9
+cdnet2014,nightVideos/streetCornerAtNight,experiments/phase2_w2w3_20261116/sources/cdnet_streetCornerAtNight.mp4,local,h264,594,244,30.0,5200,173.33,141741088,67d760dc2b9e16bf5d7e235d1e1224a6df6ac65a15947f0707792c2a4cfb7759
+ucf_crime,Fighting002,data/public/ucf_crime/Abnormal/Fighting002_x264.mp4,local,h264,320,240,30.0,2688,89.65,16956492,c1b32e3e549ca0b076e69f69ef564a40aef3cfe7e4d787b18b7ddd6a9e0b7b9c
+ucf_crime,Normal_Videos_015,data/public/ucf_crime/Normal/Normal_Videos_015_x264.mp4,local,h264,320,240,30.0,480,16.02,2895415,69e5edb4b88a6f6db47b34b4d42df99b91a9bb35824a57e068c0426c06643b99
+ucf_crime,Normal_Videos_050,data/public/ucf_crime/Normal/Normal_Videos_050_x264.mp4,local,h264,320,240,30.0,4198,139.93,35883996,0d6420c4455fd56e205747159e8c2cf97dd50cbc04b35a870090ecad18adbc77
+thesis_clips,day_empty,data/thesis_clips/day_empty.mp4,local,h264,1920,1080,29.97,777,25.94,18839446,1d37696b05e967688f257edf510bd42ff25aba0ab987e9bd260399c2889831f7
+thesis_clips,day_person,data/thesis_clips/day_person.mp4,local,h264,2160,3840,60.0,974,16.23,32490046,86fbce2143bf1545751fb12e23457b7432f04e1c02c1ad70275799052a9a66a5
+thesis_clips,night,data/thesis_clips/night.mp4,local,h264,2160,3840,30.0,607,20.23,25328644,24617a3f5ac69700571461719593ad26b862b12a51b2a913b6da210d25801a13
+thesis_clips,crowd,data/thesis_clips/crowd.mp4,local,h264,1920,1080,23.976,460,19.19,8284362,e32f2150b98488e7f1063f1fe15917e334caf510060c3ce96f131a0c89dce87b
+thesis_clips,motion_only,data/thesis_clips/motion_only.mp4,local,h264,1280,720,30.0,235,7.85,2705913,f8771ea1a79fb5a88c1876359ab62b7ceedc0a4ad2d48a7999fdce6d881ec885
+meva,G423 2018-03-07 (44 items),experiments/phase2_meva_longrun_20261117/G423/clip_list.json,streamed (not kept),,,,,,,4063857780,cd3232b925304a9bd0a253df190549e13ba6f0162966cf51032846ce19c3d921
+meva,G299 2018-03-07 (44 items),experiments/phase2_meva_longrun_20261117/G299/clip_list.json,streamed (not kept),,,,,,,7160739468,345b1c9562cb9259a4823b325190bcec01006e5a036762e1719e96f412374b2d
+ucf_crime_test,calibration manifest (200 items),experiments/risk_calibration_20261206/features/ucf_manifest.json,streamed (not kept),,,,,,,,05c58766ea20198245a162f393efa3b2a62a5a92b933fa94368a02074924f56b

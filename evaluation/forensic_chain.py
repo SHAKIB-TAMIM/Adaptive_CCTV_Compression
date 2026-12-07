@@ -105,6 +105,33 @@ def verify_event(event_dir):
     return True, {"checked": checked, "tip": prev, "files": len(manifest.get("chain", []))}
 
 
+def verify_files(event_dir, overrides=None):
+    """Authenticate every file listed in manifest.json separately (no early
+    stop), so a re-encoded clip can be told apart from edited metadata.
+    `overrides` maps a listed file name to another path to check in its
+    place (e.g. a presented copy of archive.mp4). Returns
+    {"manifest": "consistent" | "inconsistent" | "missing",
+     "files": {name: "ok" | "mismatch" | "missing"}}. "consistent" means the
+    stored links chain from GENESIS to the stored tip; the manifest itself is
+    only as trustworthy as wherever its tip was recorded."""
+    overrides = overrides or {}
+    man_path = os.path.join(event_dir, "manifest.json")
+    if not os.path.exists(man_path):
+        return {"manifest": "missing", "files": {}}
+    with open(man_path) as f:
+        manifest = json.load(f)
+    prev, consistent, files = "GENESIS", True, {}
+    for entry in manifest.get("chain", []):
+        link = hashlib.sha256((prev + entry["sha256"]).encode()).hexdigest()
+        consistent &= entry.get("prev") == prev and entry.get("link") == link
+        prev = link
+        fp = overrides.get(entry["file"], os.path.join(event_dir, entry["file"]))
+        files[entry["file"]] = ("missing" if not os.path.exists(fp) else
+                                "ok" if sha256_file(fp) == entry["sha256"] else "mismatch")
+    consistent &= prev == manifest.get("tip")
+    return {"manifest": "consistent" if consistent else "inconsistent", "files": files}
+
+
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser(description="Write/verify event hash-chain manifest")

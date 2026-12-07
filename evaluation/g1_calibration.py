@@ -21,6 +21,20 @@ arms; ROI via native_roi_encoder --mode graph, 15-frame ROI windows):
                                    background (10 s refresh) + live ROI
                                    pixels, encoded GOP 300 (no offsets);
                                    scored against the ORIGINAL frames
+  S1-longgop                       uniform with the ROI arms' GOP 300 /
+                                   scenecut off (separates the GOP effect)
+Baselines (tasks 3.6 / 3.7; same encoder settings and ROI mechanism as S3,
+only the ROI decision differs):
+  B-det[q]                         naive detector ROI: every detected box
+                                   (any class) gets offset q, no background
+                                   offset
+  C-zone[qh,qbg]                   fixed activity zone instead of detections:
+                                   16 px cells covered by a DEV-segment box
+                                   in >= 2 % of DEV frames, as <= 8
+                                   rectangles, every frame; S3 offsets
+  C-center[qh,qbg]                 fixed centre rectangle (middle half of
+                                   width and height); S3 offsets
+ROI-PSNR always uses the real detection boxes, whatever the arm encoded.
 
 Stage dev:   grid over S3 offsets on DEV segments -> ROI/global BD-rates.
 Stage test:  A0 + chosen S3 + S5-allocator (+ S1 long-GOP) on TEST segments.
@@ -29,6 +43,7 @@ BD: validate_bd.bd_rate_independent (>=4 points inside >=1 dB overlap).
 Usage:
   python3 evaluation/g1_calibration.py --stage dev  --out experiments/g1_calibration_20261117
   python3 evaluation/g1_calibration.py --stage test --out ... --qh -0.10 --qbg 0.05
+  python3 evaluation/g1_calibration.py --stage dev --out ... --arms "A0-uniform;B-det[q-0.05]"
 """
 
 import argparse
@@ -96,6 +111,81 @@ def ensure_cache(out, scene, split):
     if not cp.exists():
         build_box_cache(seg_path(out, scene, split), cp, create_detector("yolo", str(MODEL_PATH)))
     return cp
+
+
+# ── baselines B / C: the boxes an arm encodes with (tasks 3.6 / 3.7) ─────
+ZONE_CELL = 16          # px
+ZONE_MIN_FRAC = 0.02    # cell active in >= 2 % of DEV frames
+
+
+def activity_zone(dev_cache, w, h, cell=ZONE_CELL, min_frac=ZONE_MIN_FRAC):
+    """Fixed zone learnt once from the DEV segment's detections (what an
+    installer would draw over walkways / roads): cells covered by a box in
+    >= min_frac of DEV frames, as the bounding boxes of their connected
+    regions, merged to <= 8 rectangles. Returns (rects, area fraction)."""
+    import cv2
+    import numpy as np
+    import native_roi_encoder as nre
+    frames = json.loads(Path(dev_cache).read_text())
+    ny, nx = -(-h // cell), -(-w // cell)
+    occ = np.zeros((ny, nx))
+    for f in frames:
+        m = np.zeros((ny, nx), bool)
+        for b in f["boxes"]:
+            x1, y1, x2, y2 = b["bbox"]
+            x1, x2 = max(0, min(w, x1)), max(0, min(w, x2))
+            y1, y2 = max(0, min(h, y1)), max(0, min(h, y2))
+            if x2 > x1 and y2 > y1:
+                m[y1 // cell:-(-y2 // cell), x1 // cell:-(-x2 // cell)] = True
+        occ += m
+    mask = (occ / max(1, len(frames)) >= min_frac).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    comps = [{"bbox": [int(x * cell), int(y * cell), int(min(w, (x + bw) * cell)),
+                       int(min(h, (y + bh) * cell))], "priority": "high"}
+             for x, y, bw, bh, _ in stats[1:n]]
+    if not comps:
+        return [], 0.0
+    rects = nre.merge_boxes(comps, 8, 0, w, h, 64)
+    cover = np.zeros((h, w), bool)
+    for x1, y1, x2, y2, _ in rects:
+        cover[y1:y2, x1:x2] = True
+    return [r[:4] for r in rects], round(float(cover.mean()), 4)
+
+
+def derived_cache(cache, kind):
+    """Cache file an arm encodes with: 'det' = the detections, every class
+    weighted equally (priority high); 'zone' / 'center' = the same fixed
+    rectangles on every frame. Written next to the run (atomic, shared by
+    parallel workers); the scored ROI stays the original detections."""
+    import native_roi_encoder as nre
+    cache = Path(cache)
+    out = cache.parent.parent                   # <out>/caches/<scene>__<split>.json
+    scene, split = cache.stem.rsplit("__", 1)
+    dst = out / "derived_caches" / f"{scene}__{split}__{kind}.json"
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    frames = json.loads(cache.read_text())
+    if kind == "det":
+        data = [{"frame_idx": f["frame_idx"],
+                 "boxes": [dict(b, priority="high") for b in f["boxes"]]} for f in frames]
+    else:
+        w, h, _, _ = nre.probe(str(seg_path(out, scene, split)))
+        if kind == "center":
+            rects, frac = [[w // 4, h // 4, w - w // 4, h - h // 4]], 0.25
+        else:
+            rects, frac = activity_zone(out / "caches" / f"{scene}__dev.json", w, h)
+            if not rects:                       # no DEV activity: fall back to the centre
+                rects, frac = [[w // 4, h // 4, w - w // 4, h - h // 4]], 0.25
+        zb = [{"bbox": list(r), "priority": "high", "class": -1} for r in rects]
+        data = [{"frame_idx": f["frame_idx"], "boxes": zb} for f in frames]
+        zp = out / "derived_caches" / f"{scene}__{split}__{kind}.zone.json"
+        zp.write_text(json.dumps({"rects": rects, "area_frac": frac, "size": [w, h],
+                                  "cell": ZONE_CELL, "min_frac": ZONE_MIN_FRAC}))
+    tmp = dst.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, dst)
+    return dst
 
 
 # ── RateAllocator -> per-region qoffsets (task 2.16) ─────────────────────
@@ -250,16 +340,25 @@ def encode(arm, src, cache, dst, crf):
         q_bg = float(arm.split("qbg")[1].rstrip("]"))
         encode_allocator(src, cache, dst, crf, q_bg)
         return
-    # S3[qh<v>,qbg<v>]
     body = arm[arm.index("[") + 1:-1]
-    qh = float(body.split(",")[0][2:])
-    qbg = float(body.split(",")[1][3:])
+    if arm.startswith("B-det"):                 # B-det[q<v>]: one offset, no background offset
+        qh = qm = float(body[1:])
+        qbg = 0.0
+        cache = derived_cache(cache, "det")
+    else:                                       # S3 / C-zone / C-center [qh<v>,qbg<v>]
+        qh = float(body.split(",")[0][2:])
+        qm = round(qh / 2, 4)
+        qbg = float(body.split(",")[1][3:])
+        if arm.startswith("C-zone"):
+            cache = derived_cache(cache, "zone")
+        elif arm.startswith("C-center"):
+            cache = derived_cache(cache, "center")
     import native_roi_encoder as nre
     ns = Namespace(source=str(src), cache=str(cache), output=str(dst), codec="libx265",
                    bitrate=0, crf=crf, preset="medium", gop=300, mode="graph",
                    roi_window=15, bg_when_empty=True, max_regions=8, pad=8, min_size=64,
                    order="roi_first", auto_static=False, workdir=None, keep_chunks=False,
-                   q_high=qh, q_med=round(qh / 2, 4), q_bg=qbg)
+                   q_high=qh, q_med=qm, q_bg=qbg)
     if nre.encode(ns) != 0:
         raise RuntimeError(f"invalid encode {dst}")
 
@@ -324,11 +423,11 @@ def run_jobs(out, jobs, workers, rows_path):
     return [done[tuple(j[:4])] for j in jobs if tuple(j[:4]) in done]
 
 
-def bd_table(rows, split):
+def bd_table(rows, split, anchor="A0-uniform"):
     from validate_bd import bd_rate_independent
     out = []
     scenes = sorted({r["scene"] for r in rows})
-    arms = sorted({r["arm"] for r in rows if r["arm"] != "A0-uniform"})
+    arms = sorted({r["arm"] for r in rows if r["arm"] not in ("A0-uniform", anchor)})
     for sc in scenes:
         def curve(arm, m):
             p = sorted((r["kbps"], r[m]) for r in rows if r["scene"] == sc and
@@ -336,7 +435,7 @@ def bd_table(rows, split):
             return [x[1] for x in p], [x[0] for x in p]
         for arm in arms:
             for m in ("roi_psnr", "psnr", "bg_psnr"):
-                qa, ra = curve("A0-uniform", m)
+                qa, ra = curve(anchor, m)
                 qt, rt = curve(arm, m)
                 v, info = bd_rate_independent(qa, ra, qt, rt)
                 out.append({"split": split, "scene": sc, "arm": arm, "metric": m,
@@ -436,7 +535,7 @@ def main():
     p.add_argument("--qh", type=float, default=None)
     p.add_argument("--qbg", type=float, default=None)
     p.add_argument("--arms", default=None,
-                   help="test stage: ';'-separated arm list overriding the default")
+                   help="';'-separated arm list overriding the stage's default")
     a = p.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -447,12 +546,13 @@ def main():
     for sc in SCENES:
         make_segment(out, sc, split)
         ensure_cache(out, sc, split)
-    if split == "dev":
+    if a.arms:
+        arms = a.arms.split(";")
+    elif split == "dev":
         arms = ["A0-uniform"] + [f"S3[qh{qh},qbg{qbg}]" for qh in GRID_QH for qbg in GRID_QBG]
     else:
-        arms = a.arms.split(";") if a.arms else [
-            "A0-uniform", "S1-longgop", f"S3[qh{a.qh},qbg{a.qbg}]",
-            f"S5-allocator[qbg{a.qbg}]", "S4-composite"]
+        arms = ["A0-uniform", "S1-longgop", f"S3[qh{a.qh},qbg{a.qbg}]",
+                f"S5-allocator[qbg{a.qbg}]", "S4-composite"]
     jobs = [(sc, split, arm, crf, str(out)) for sc in SCENES for arm in arms for crf in CRFS]
     t0 = time.perf_counter()
     rows = run_jobs(out, jobs, a.workers, out / f"rows_{split}.jsonl")
@@ -460,23 +560,29 @@ def main():
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    bd = bd_table(rows, split)
-    with open(out / f"bd_{split}.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(bd[0]))
-        w.writeheader()
-        w.writerows(bd)
-    # per-arm summary across scenes
-    summ = {}
-    for arm in sorted({b["arm"] for b in bd}):
-        s = {}
-        for m in ("roi_psnr", "psnr", "bg_psnr"):
-            v = [b["bd_rate_pct"] for b in bd if b["arm"] == arm and b["metric"] == m
-                 and b["valid"]]
-            s[m] = {"n_valid": len(v), "mean": round(sum(v) / len(v), 2) if v else None,
-                    "per_scene": {b["scene"]: b["bd_rate_pct"] for b in bd
-                                  if b["arm"] == arm and b["metric"] == m}}
-        summ[arm] = s
-    (out / f"summary_{split}.json").write_text(json.dumps(summ, indent=1))
+    # BD-rates vs uniform; with S1-longgop in the run also vs S1 (same GOP as
+    # the ROI arms, so the ROI decision alone is compared)
+    for anchor, tag in (("A0-uniform", ""), ("S1-longgop", "_vs_S1")):
+        if anchor != "A0-uniform" and not any(r["arm"] == anchor for r in rows):
+            continue
+        bd = bd_table(rows, split, anchor)
+        with open(out / f"bd_{split}{tag}.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(bd[0]))
+            w.writeheader()
+            w.writerows(bd)
+        summ_a = {}
+        for arm in sorted({b["arm"] for b in bd}):
+            s = {}
+            for m in ("roi_psnr", "psnr", "bg_psnr"):
+                v = [b["bd_rate_pct"] for b in bd if b["arm"] == arm and b["metric"] == m
+                     and b["valid"]]
+                s[m] = {"n_valid": len(v), "mean": round(sum(v) / len(v), 2) if v else None,
+                        "per_scene": {b["scene"]: b["bd_rate_pct"] for b in bd
+                                      if b["arm"] == arm and b["metric"] == m}}
+            summ_a[arm] = s
+        (out / f"summary_{split}{tag}.json").write_text(json.dumps(summ_a, indent=1))
+        if not tag:
+            summ = summ_a
     (out / f"provenance_{split}.json").write_text(json.dumps({
         "command": " ".join(sys.argv), "wall_s": round(time.perf_counter() - t0, 1),
         "scenes": {k: [str(v[0].relative_to(ROOT)), v[1], v[2], v[3]] for k, v in SCENES.items()},

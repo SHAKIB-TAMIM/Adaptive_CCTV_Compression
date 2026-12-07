@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for edge-node/event_archive.py (task 2.17: event evidence as video).
+"""Tests for edge-node/event_archive.py (task 2.17: event evidence as video;
+task 4.7: perceptual signatures and the two-tier verifier).
 
 Run: python3 evaluation/test_event_archive.py   (works without pytest)
 Needs ffmpeg with libx264. Uses temp dirs; ~30 s.
@@ -21,7 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "edge-node"))
 sys.path.insert(0, HERE)
 
-from event_archive import CLIP, EVENT, FRAMES, EventArchive, verify_archive  # noqa: E402
+from event_archive import (CLIP, EVENT, FRAMES, EventArchive, verify_archive,  # noqa: E402
+                           verify_content)
 from forensic_chain import collect_event_files, verify_event, write_manifest  # noqa: E402
 
 W, H, FPS = 640, 360, 15
@@ -170,6 +172,82 @@ def test_crash_leaves_decodable_prefix():
     while cap.read()[0]:
         n += 1
     assert n >= 30, f"only {n} frames decodable after a crash"
+
+
+def _decode_all(path):
+    cap, out = cv2.VideoCapture(path), []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        out.append(f)
+    cap.release()
+    return out
+
+
+def _encode(frames, path, crf=23, scale=None):
+    h, w = frames[0].shape[:2]
+    vf = ["-vf", scale] if scale else []
+    p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                          "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-", *vf, "-c:v", "libx264",
+                          "-crf", str(crf), "-preset", "veryfast", "-pix_fmt", "yuv420p", path],
+                         stdin=subprocess.PIPE)
+    for f in frames:
+        p.stdin.write(f.tobytes())
+    p.stdin.close()
+    assert p.wait() == 0
+    return path
+
+
+def test_signatures_recorded_per_frame():
+    import perceptual_hash as ph
+    d = tempfile.mkdtemp()
+    try:
+        ev = os.path.join(d, "event_sig")
+        frames = _frames(30)
+        _archive(ev, 20, 10, frames=frames)
+        lines = [json.loads(l) for l in open(os.path.join(ev, FRAMES))]
+        assert all(ph.decode(l["sig"]).shape == (ph.GRID, ph.GRID) for l in lines)
+        assert (ph.decode(lines[7]["sig"]) == ph.frame_signature(frames[7])).all()
+        assert json.load(open(os.path.join(ev, EVENT)))["signature"] == ph.VERSION
+    finally:
+        shutil.rmtree(d)
+
+
+def test_content_tier_tells_reencoding_from_tampering():
+    d = tempfile.mkdtemp()
+    try:
+        ev = os.path.join(d, "event_ct")
+        _archive(ev, 40, 30)
+        dec = _decode_all(os.path.join(ev, CLIP))
+        assert verify_content(ev)["verdict"] == "exact"
+        # benign: re-encode, rescale
+        for name, kw in (("crf32", {"crf": 32}), ("half", {"crf": 28, "scale": "scale=320:180"})):
+            r = verify_content(ev, clip=_encode(dec, os.path.join(d, name + ".mp4"), **kw))
+            assert r["verdict"] == "content_intact", (name, r)
+        # black box on frames 10-14, then re-encoded
+        bb = [f.copy() for f in dec]
+        for k in range(10, 15):
+            bb[k][40:120, 300:420] = 0
+        r = verify_content(ev, clip=_encode(bb, os.path.join(d, "bb.mp4")))
+        assert r["verdict"] == "tampered" and [a["k"] for a in r["content"]["altered"]] == list(range(10, 15))
+        # deleted frames 30-34 / inserted copies at 50
+        r = verify_content(ev, clip=_encode(dec[:30] + dec[35:], os.path.join(d, "del.mp4")))
+        assert r["verdict"] == "tampered" and r["content"]["deleted"] == [[30, 34]], r["content"]
+        r = verify_content(ev, clip=_encode(dec[:50] + dec[0:4] + dec[50:], os.path.join(d, "ins.mp4")))
+        assert r["verdict"] == "tampered" and r["content"]["inserted"] == [[50, 53]], r["content"]
+        # metadata edit, missing manifest
+        fj = os.path.join(d, "frames.jsonl")
+        lines = open(os.path.join(ev, FRAMES)).read().splitlines()
+        x = json.loads(lines[3])
+        x["risk"] = 0.01
+        lines[3] = json.dumps(x)
+        open(fj, "w").write("\n".join(lines) + "\n")
+        assert verify_content(ev, overrides={FRAMES: fj})["verdict"] == "tampered"
+        os.remove(os.path.join(ev, "manifest.json"))
+        assert verify_content(ev)["verdict"] == "unverifiable"
+    finally:
+        shutil.rmtree(d)
 
 
 def test_legacy_jpeg_layout_manifest_unchanged():

@@ -1,164 +1,72 @@
-\section{Methodology}
+% Method section, rewritten 2026-12-07 (task 6.3) from the implementation as
+% evaluated: edge-node/capture_stream.py and the shared modules risk_model,
+% temporal_policy, event_archive, perceptual_hash, roi_recorder, and
+% evaluation/native_roi_encoder.py. The previous draft (git history, commit
+% 377281603) described a geometric-mean risk fusion, a Lagrangian allocator as
+% the core method and 1 s / 2 s re-encoded event buffers; none of these is
+% what the system does or what the evidence measures (see paper/OUTLINE.md).
+% Numbers marked \pending{} come from runs still in progress.
+\providecommand{\pending}[1]{\textcolor{red}{[#1]}}
+
+\section{Method}
 \label{sec:methodology}
 
-\subsection{System Architecture}
+\subsection{System overview}
 \label{sec:architecture}
 
-Our system follows a three-tier edge-cloud architecture designed for scalability and low-latency operation (Figure~\ref{fig:architecture}). The \textbf{camera tier} captures raw video at native resolution and frame rate. The \textbf{edge tier} performs risk scoring, adaptive encoding, and forensic buffer management. The \textbf{cloud tier} provides archival storage, long-term analytics, and model updates.
+Each camera is served by an edge node that analyses every frame at a fixed loop rate $f$ (15~fps by default), decides a surveillance state for the frame, and writes three outputs: the stored video, a live preview for the operator dashboard, and, for every critical event, a self-contained evidence archive. The node is a single process per camera; a multi-camera wrapper runs the same per-camera code in threads and adds audio, cross-camera re-identification and pan--tilt--zoom control, which are not part of the evaluation. The per-frame pipeline is:
 
-\begin{figure}[t]
-    \centering
-    \begin{verbatim}
-    +-----------+     +------------------+     +-----------+
-    |  Camera   |---->|  Edge Server     |---->|  Cloud    |
-    |  (1080p)  |     |  - Risk Scoring  |     |  Storage  |
-    |  30 fps   |     |  - Adaptive Enc  |     |  Analytics|
-    +-----------+     |  - Forensic Buf  |     +-----------+
-                      +------------------+
-    \end{verbatim}
-    \caption{Three-tier edge-cloud architecture for adaptive surveillance compression.}
-    \label{fig:architecture}
-\end{figure}
+\begin{enumerate}
+  \item scene analysis: low-light enhancement, object detection every third frame, region tracking and a motion fallback (Section~\ref{sec:analysis});
+  \item a risk score and a three-state machine NORMAL / ALERT / CRITICAL (Section~\ref{sec:risk});
+  \item encoder-native region-of-interest quantisation of the stored stream (Section~\ref{sec:roi});
+  \item risk-state temporal adaptation: the stored stream's frame rate, resolution and GOP follow the state, while analysis and evidence keep the full loop rate (Section~\ref{sec:temporal});
+  \item event evidence: a time-bounded buffer of original frames before each critical onset and a window after it, archived as one video with per-frame metadata, a hash chain and perceptual signatures (Section~\ref{sec:evidence}).
+\end{enumerate}
 
-The edge server receives raw video frames and executes three concurrent pipelines: (i)~a risk scoring pipeline that computes per-frame risk scores from visual, temporal, and audio features; (ii)~a rate allocation pipeline that distributes the bit budget across ROI and background regions based on the risk score; and (iii)~a forensic buffer pipeline that maintains pre-event and post-event quality windows. The encoded bitstream is transmitted to the cloud for archival, with optional local caching for latency-sensitive applications.
+\subsection{Scene analysis}
+\label{sec:analysis}
 
-\subsection{Problem Formulation}
-\label{sec:formulation}
+Let $Y_t$ be the luma of frame $t$ (the mean of $|Y_t - Y_{t-1}|$, divided by 128, is the scene-change score $c_t$). When the mean luma is below 80, the frame given to the detector is first enhanced with CLAHE~\cite{zuiderveld1994clahe} on the L channel (clip limit 4.0 below a mean of 40, otherwise 3.0; $8\times8$ tiles). A YOLOv8n detector~\cite{jocher2023yolov8} runs on every third analysed frame with a confidence threshold of 0.20 in low light and 0.30 otherwise. Persons receive priority HIGH, vehicles (car, motorcycle, bus, train, truck) MEDIUM, all other classes LOW.
 
-We formulate risk-aware compression as a constrained optimization problem. Let $\mathbf{X}_t$ denote the video frame at time $t$, and let $\mathcal{R}_t \subset \mathbf{X}_t$ denote the set of regions of interest. The encoder must minimize total distortion subject to a bit budget constraint:
+Detections are merged into a set of tracked regions $\mathcal{R}_t$: a detection that overlaps a tracked region with IoU $\geq 0.3$ moves the region's box 40\,\% of the way towards it and resets its time-to-live to 30 frames; other detections start new regions; between detections every region's time-to-live decreases by one and expired regions are dropped. When no region is tracked and $c_t > 0.10$, a motion fallback thresholds $|Y_t - Y_{t-1}|$ at 25, cleans the mask (one erosion, three dilations) and adds every connected component of at least 400~px as a LOW region, so that motion in scenes the detector misses (night, unusual objects) still raises the risk.
 
-\begin{equation}
-\label{eq:optimization}
-\min_{\{Q_i\}} \sum_{i} w_i \cdot D_i(Q_i) \quad \text{subject to} \quad \sum_{i} R_i(Q_i) \leq B_t
-\end{equation}
+\subsection{Risk score and surveillance states}
+\label{sec:risk}
 
-where $Q_i$ is the quantization parameter for region $i$, $D_i(Q_i)$ is the distortion (measured as mean squared error), $R_i(Q_i)$ is the resulting bitrate, $B_t$ is the total bit budget for frame $t$, and $w_i$ is the risk-weighted importance of region $i$. For ROI regions, $w_i = 1 + \alpha \cdot s_t$ where $s_t \in [0, 1]$ is the frame-level risk score and $\alpha$ is a scaling constant. For background regions, $w_i = 1 / (1 + \beta \cdot s_t)$, where $\beta$ controls background quality degradation during high-risk periods.
-
-The Lagrangian relaxation of~\eqref{eq:optimization} yields:
-
-\begin{equation}
-\label{eq:lagrangian}
-\min_{\{Q_i\}} \sum_{i} \left[ w_i \cdot D_i(Q_i) + \lambda \cdot R_i(Q_i) \right]
-\end{equation}
-
-where $\lambda$ is the Lagrange multiplier that controls the rate-distortion tradeoff. The optimal $\lambda^*$ is found by binary search such that $\sum_i R_i(Q_i^*) = B_t$.
-
-\subsection{Risk Scoring Algorithm}
-\label{sec:risk_scoring}
-
-The risk scoring engine computes a scalar score $s_t \in [0, 1]$ for each frame by fusing three modalities:
-
-\textbf{Visual risk} ($s_t^{\text{vis}}$) captures scene activity through two features:
-\begin{itemize}
-    \item \emph{Optical flow magnitude}: dense optical flow~\cite{farneback2003two} is computed between consecutive frames. The mean flow magnitude $\bar{F}_t$ is normalized to $[0, 1]$.
-    \item \emph{Edge density with CLAHE}: Contrast Limited Adaptive Histogram Equalization (CLAHE)~\cite{zuiderveld1994contrast} is applied to enhance local contrast, followed by Canny edge detection. The edge pixel ratio $E_t$ provides a scene complexity measure.
-\end{itemize}
-
-\textbf{Temporal risk} ($s_t^{\text{temp}}$) captures change dynamics:
-\begin{itemize}
-    \item \emph{Inter-frame difference}: the fraction of pixels with intensity change exceeding threshold $\tau$ is computed as $D_t = \frac{1}{|\mathbf{X}_t|} \sum_{(x,y)} \mathbb{1}[|\mathbf{X}_t(x,y) - \mathbf{X}_{t-1}(x,y)| > \tau]$.
-    \item \emph{Scene transition}: a simple scene change detector flags cuts and gradual transitions by comparing histogram distances between consecutive frames.
-\end{itemize}
-
-\textbf{Audio risk} ($s_t^{\text{audio}}$, optional) captures acoustic anomalies:
-\begin{itemize}
-    \item \emph{RMS energy}: root-mean-square energy of the audio signal normalized to $[0, 1]$.
-    \item \emph{Spectral centroid}: high-frequency content indicates alarm sounds, glass breaking, or raised voices.
-\end{itemize}
-
-The final risk score is computed as a weighted geometric mean:
-
+The risk of frame $t$ is an additive score of the tracked regions, their area, the hour of day and the scene change:
 \begin{equation}
 \label{eq:risk}
-s_t = \left( s_t^{\text{vis}} \right)^{\gamma_v} \cdot \left( s_t^{\text{temp}} \right)^{\gamma_t} \cdot \left( s_t^{\text{audio}} \right)^{\gamma_a}
+s_t = \min\Big(1,\ \sum_{r \in \mathcal{R}_t} w(p_r) + 0.25\,a_t + 0.20\,\mathbb{1}[h_t \notin [6, 22)] + 0.15\min(c_t, 1) + \min(0.04\,|\mathcal{R}_t|,\ 0.15)\Big),
 \end{equation}
+with $w(\text{HIGH}) = 0.30$, $w(\text{MEDIUM}) = 0.10$, $w(\text{LOW}) = 0.03$, $a_t$ the fraction of the frame covered by region boxes and $h_t$ the hour. The state machine enters CRITICAL when $s_t \geq 0.65$ and leaves it for ALERT when $s_t$ falls below 0.50; outside CRITICAL it is ALERT while $s_t \geq 0.30$ and NORMAL below, except that after a CRITICAL period it stays ALERT for a further 8 frames (hysteresis).
 
-where $\gamma_v + \gamma_t + \gamma_a = 1$ are modality weights. In our implementation, $(\gamma_v, \gamma_t, \gamma_a) = (0.5, 0.3, 0.2)$.
+\paragraph{Calibrated CRITICAL rule.} The hand-set score fires CRITICAL whenever about two persons are present, which in a busy corridor means tens of critical onsets per hour (Section~\ref{sec:exp_storage}). We therefore keep ALERT as ``activity present'' ($s_t \geq 0.30$) and replace the CRITICAL rule by a calibrated one that targets anomalous incidents: CRITICAL is entered when a score $z_t$ stays $\geq \tau$ for $d$ consecutive frames and is held until $z_t$ has been below $\tau$ for $T_h$ seconds, after which the original 8-frame hysteresis applies. Two scores are calibrated: the original $s_t$ with new $(\tau, d, T_h)$, and a logistic regression on causal 2~s window features (mean and maximum of object counts, region area, scene change, moving-pixel fraction, DIS optical flow~\cite{kroeger2016dis} statistics on a 320~px luma, flow and motion inside person boxes, person speed and proximity, brightness change). The calibration uses the incident windows of the UCF-Crime test set~\cite{sultani2018ucfcrime} as positives and its normal videos as negatives, on static-camera shots only, with the operating point chosen on a calibration half for the highest incident recall at no more than 5\,\% CRITICAL occupancy on normal footage. One implementation of the score, the features and both state machines is shared by the live node, the offline replays and the calibration, so that a calibrated rule runs exactly as it was calibrated. All results in this paper use the hand-set rule; the calibration and its effect on storage are ongoing work (Section~\ref{sec:discussion}).
 
-\subsection{Lagrangian Rate Allocation}
+\subsection{Encoder-native region-of-interest quantisation}
+\label{sec:roi}
+
+Region quality is controlled inside a standard encoder rather than by modifying pixels: each frame carries region-of-interest side data (FFmpeg \texttt{addroi}) that libx265 and libx264 translate into per-block QP offsets. The stored stream is cut into windows of 15 frames; the boxes of a window are padded by 8~px, enlarged to at least 64~px (the HEVC CTU), merged where they overlap and reduced to at most 8 rectangles by merging the pair with the smallest growth. A merged region containing a HIGH box receives offset $q_h$, other regions $q_m = q_h/2$, and the whole frame receives the background offset $q_b$, listed after the regions so that region offsets take precedence (offsets are fractions of the encoder's QP range; negative raises quality). The offsets depend on the state: NORMAL uses $(q_h, q_m, q_b)$ together with a long GOP and scene-cut detection off (static backgrounds are cheap to predict); ALERT uses $(q_h, q_m)$ with a neutral background; CRITICAL uses no offsets, i.e.\ full quality everywhere. The offsets were calibrated on development segments of eight static scenes (Section~\ref{sec:exp_roi}); the two pre-registered candidates are $(q_h, q_b) = (-0.05, +0.15)$ and $(-0.05, +0.05)$, and the live node defaults to $(-0.10, -0.05, +0.10)$ for $(q_h, q_m, q_b)$.
+
+\subsection{Risk-state temporal adaptation}
+\label{sec:temporal}
+
+Analysis is decoupled from storage. Detection, risk scoring, the state machine and the event buffers always run at the loop rate $f$, so a quiet scene never delays or misses a transition into CRITICAL; only the stored stream changes with the state $\sigma$. With target stored rates $f_\sigma$ (NORMAL 2~fps, ALERT 10~fps, CRITICAL native), the node keeps every $k_\sigma$-th analysed frame,
+\begin{equation}
+k_\sigma = \max\!\left(1, \left\lfloor f / f_\sigma \right\rfloor\right), \qquad f^{\text{out}}_\sigma = f / k_\sigma, \qquad g_\sigma = \operatorname{round}\!\left(G_\sigma\, f^{\text{out}}_\sigma\right),
+\end{equation}
+where $g_\sigma$ is the GOP length in frames for a GOP duration $G_\sigma$ of 10~s, 2~s and 0.67~s respectively. The stored width is 640~px in NORMAL, 854~px in ALERT and native in CRITICAL, with the height following the source aspect ratio and no upscaling. The first frame after a state change is always kept, and the encoder is restarted once per state change with the new size, rate and GOP. A tuned variant (NORMAL 1~fps with a 30~s GOP, CRITICAL 2~s GOP, and a 5~s hold before downgrading the stored state) is evaluated alongside the design values (Section~\ref{sec:exp_storage}).
+
+\subsection{Event evidence and its verification}
+\label{sec:evidence}
+
+\paragraph{Archive.} The node keeps the original frames of the last $T_{\text{pre}} = 15$~s in a time-bounded buffer at the full loop rate. At every transition into CRITICAL it hands that buffer, and then every analysed frame of the following $T_{\text{post}} = 10$~s, to a background encoder; several events may be open at once, so a new onset never truncates an earlier archive. Each event directory holds: \texttt{archive.mp4} (H.264, CRF 18, closed 2~s GOPs, fragmented MP4 flushed per fragment, so a crash leaves the completed fragments decodable); \texttt{frames.jsonl}, one line per archived frame with its index, part (pre/post), frame number, wall-clock time, regions, risk and perceptual signature; \texttt{event.json} with the event metadata and status; and \texttt{manifest.json}, a hash chain over these files, $\ell_0 = \text{GENESIS}$, $\ell_i = \text{SHA-256}(\ell_{i-1} \,\|\, \text{SHA-256}(\text{file}_i))$, written once the encode has finished~\cite{haber1991timestamp}. Compared with the original per-frame JPEG evidence, the archive is 10--22$\times$ smaller (11.5--13.9~MB per 1080p event; Section~\ref{sec:exp_storage}) and no longer stalls the capture loop.
+
+\paragraph{Perceptual signature.} The SHA-256 chain proves that files are bit-exact, so it cannot distinguish a benign re-encode (an export or a platform transcode) from tampering. Each archived frame therefore also carries a perceptual signature: its luma averaged over a $32\times32$ grid of cells, $S_t = \mathrm{A}_{32\times32}(Y_t)$, stored as 1024 bytes. Cell means average compression noise away, while an edit shifts the cells it covers by its contrast; the grid also localises the edit. (A block-wise DCT perceptual hash was rejected during development: a CRF~30 re-encode flipped more of its bits than a black box over 2.8\,\% of the frame.) The construction follows block-mean perceptual hashing~\cite{yang2006blockmean}, with the means kept as values rather than bits so that a threshold can be set in luma levels.
+
+\paragraph{Two-tier verification.} Given an event directory and a presented copy of its video, the verifier first authenticates every file against the manifest separately (exact tier). If the per-frame metadata is authentic, it decodes the presented copy, computes its signatures and aligns them with the recorded ones by a banded dynamic programme that allows frames to be missing or added. For each matched pair it fits $S^{\text{obs}} \approx g\,S^{\text{rec}} + o$ by robust least squares, which absorbs global brightness and contrast changes, and flags the cells whose residual exceeds $\tau$; frames with $|g - 1| > 0.2$ or $|o| > 25$ are reported as globally adjusted. The verdict is \emph{exact} (all files bit-exact), \emph{content intact} (only the video's encoding changed), \emph{tampered} (metadata changed, or frames altered, missing or added, with their positions and the affected cells), or \emph{unverifiable} (no consistent manifest or no recorded signatures). The threshold, $\tau = 31$ luma levels, was set on development archives as the worst residual of ten benign transforms (x264 at CRF 23--35, x265, VP9, AV1, MJPEG, a container remux and a half-size rescale) plus a margin of two levels (Section~\ref{sec:exp_forensics}). The manifest is only as trustworthy as the place where its final link $\ell$ is recorded; anchoring it outside the node is outside the scope of this work.
+
+\subsection{Rate allocator}
 \label{sec:rate_allocation}
 
-Given the risk score $s_t$ and bit budget $B_t$, the rate allocator distributes bits across regions using the Lagrangian framework from Section~\ref{sec:formulation}. The allocator operates in three steps:
-
-\textbf{Step 1: Budget partitioning.} The total budget is split between ROI and background:
-\begin{equation}
-B_t^{\text{ROI}} = B_t \cdot \frac{s_t^{\alpha_{\text{alloc}}}}{s_t^{\alpha_{\text{alloc}}} + (1-s_t)^{\alpha_{\text{alloc}}}}, \quad B_t^{\text{BG}} = B_t - B_t^{\text{ROI}}
-\end{equation}
-where $\alpha_{\text{alloc}} = 2$ controls the aggressiveness of ROI prioritization.
-
-\textbf{Step 2: Lagrangian optimization per region.} For each region, the encoder finds the quantization parameter that minimizes $D_i(Q_i) + \lambda R_i(Q_i)$ using the rate model $R_i(Q_i) = a_i \cdot Q_i^{-b_i}$ fitted to codec-specific RD curves.
-
-\textbf{Step 3: Lambda search.} The Lagrange multiplier $\lambda$ is found by binary search over $[10^{-6}, 10^{1}]$ until the total bitrate converges to $B_t \pm 1\%$. Our lambda sweep experiments (Table~\ref{tab:lambda_sweep}) show that $\lambda = 10^{-4}$ achieves near-optimal efficiency for typical surveillance budgets.
-
-\begin{table}[t]
-\centering
-\caption{Lambda sweep results showing bitrate convergence for the Lagrangian allocator.}
-\label{tab:lambda_sweep}
-\begin{tabular}{cc}
-\toprule
-$\lambda$ & Achieved Bitrate (kbps) \\
-\midrule
-$10^{-4}$ & 465.2 \\
-$10^{-3}$ & 257.9 \\
-$10^{-2}$ & 120.0 \\
-$10^{-1}$ & 120.0 \\
-$10^{0}$  & 120.0 \\
-$10^{1}$  & 120.0 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{Forensic Evidence Preservation}
-\label{sec:forensic}
-
-The forensic evidence preservation mechanism ensures that critical events are captured at elevated quality through a buffer management scheme. We define three quality zones:
-
-\begin{itemize}
-    \item \textbf{Pre-event buffer} ($T_{\text{pre}}$ frames before risk threshold crossing): frames are retroactively re-encoded at higher quality using stored reference frames, ensuring that the moments leading up to an incident are preserved.
-    \item \textbf{Event window} (frames where $s_t > \theta_{\text{critical}}$): the ROI quality is maximized, with $\lambda$ reduced to ensure sufficient bits for forensic detail.
-    \item \textbf{Post-event buffer} ($T_{\text{post}}$ frames after risk drops below threshold): quality is gradually reduced over a decay period to capture the aftermath of an event without sudden quality transitions.
-\end{itemize}
-
-In our experiments, we use $T_{\text{pre}} = 30$ frames (1~s at 30~fps) and $T_{\text{post}} = 60$ frames (2~s), providing a 3-second forensic window around each detected event.
-
-\subsection{Adaptive GOP and Resolution Switching}
-\label{sec:adaptive}
-
-The adaptive GOP structure modulates the Group of Pictures length based on risk level:
-
-\begin{equation}
-\text{GOP}(s_t) = \text{GOP}_{\min} + (\text{GOP}_{\max} - \text{GOP}_{\min}) \cdot (1 - s_t)
-\end{equation}
-
-During low-risk periods ($s_t \to 0$), long GOPs ($\text{GOP}_{\max} = 120$) maximize temporal compression. During high-risk periods ($s_t \to 1$), short GOPs ($\text{GOP}_{\min} = 8$) enable frequent I-frames for error resilience and forensic accessibility.
-
-Resolution switching operates analogously: background regions are downscaled to a lower resolution during low-risk periods and upscaled during high-risk periods, leveraging the spatial resolution allocation parameter $\text{bg\_scale} \in [0.46, 0.92]$ observed in our rate allocator experiments (Table~\ref{tab:rate_allocator}).
-
-\begin{table}[t]
-\centering
-\caption{Rate allocator performance across budget levels and risk states. Background quality and scale adapt to the risk state within each budget tier.}
-\label{tab:rate_allocator}
-\begin{tabular}{cccccc}
-\toprule
-Budget (kbps) & State & $\lambda$ & Achieved (kbps) & BG Quality & BG Scale \\
-\midrule
-200 & Normal   & $6.1 \times 10^{-5}$ & 200.9 & 73 & 0.82 \\
-200 & Alert    & $1.6 \times 10^{-3}$ & 200.0 & 56 & 0.70 \\
-200 & Critical & $1.9 \times 10^{-3}$ & 199.8 & 83 & 0.89 \\
-\midrule
-500 & Normal   & $1.0 \times 10^{-6}$ & 442.5 & 60 & 0.73 \\
-500 & Alert    & $5.5 \times 10^{-5}$ & 499.4 & 57 & 0.70 \\
-500 & Critical & $6.8 \times 10^{-5}$ & 499.8 & 87 & 0.92 \\
-\midrule
-1000 & Normal   & $1.0 \times 10^{-6}$ & 684.4 & 41 & 0.58 \\
-1000 & Alert    & $1.0 \times 10^{-6}$ & 879.6 & 52 & 0.67 \\
-1000 & Critical & $1.0 \times 10^{-6}$ & 879.6 & 82 & 0.89 \\
-\midrule
-2000 & Normal   & $1.0 \times 10^{-6}$ & 879.6 & 29 & 0.46 \\
-2000 & Alert    & $1.0 \times 10^{-6}$ & 879.6 & 36 & 0.53 \\
-2000 & Critical & $1.0 \times 10^{-6}$ & 879.6 & 56 & 0.70 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-Table~\ref{tab:rate_allocator} demonstrates the adaptive behavior: at a 200~kbps budget, the allocator maintains high background quality during normal operation (BG quality 73, scale 0.82), reduces it during alert states to 56 at scale 0.70, and raises it to 83 at scale 0.89 during critical events---the latter reflecting the forensic preservation mechanism's override of the standard allocation policy.
+The node also contains a Lagrangian rate allocator that maps a bit budget to per-region quality. Evaluated as its own method on the same held-out scenes, its offsets saturated and it was dominated by the fixed offsets of Section~\ref{sec:roi}; it is therefore reported as an ablation (Section~\ref{sec:exp_ablation}) and is not part of the proposed method.
