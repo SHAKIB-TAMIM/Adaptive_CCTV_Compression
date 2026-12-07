@@ -39,6 +39,9 @@ STATE_FPS = {STATE_NORMAL: 2.0, STATE_ALERT: 10.0, STATE_CRITICAL: None}
 # GOP length per state, in SECONDS of output video (NORMAL = ~10 s
 # background refresh, W2 task 2.8).
 STATE_GOP_SECONDS = {STATE_NORMAL: 10.0, STATE_ALERT: 2.0, STATE_CRITICAL: 0.67}
+# Stored width per state (W3/2.6); height follows the source aspect and the
+# source is never upscaled (None = native: CRITICAL keeps full resolution).
+STATE_WIDTH = {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: None}
 
 _RANK = {STATE_NORMAL: 0, STATE_ALERT: 1, STATE_CRITICAL: 2}
 
@@ -82,6 +85,15 @@ def state_stride(native_fps, state, state_fps=None):
     if not target or target >= native_fps:
         return 1
     return max(1, int(math.floor(native_fps / target)))
+
+
+def state_size(state, src_w, src_h, state_width=None):
+    """Stored frame size for a state: STATE_WIDTH wide (even height, source
+    aspect), or the source size when that is not smaller."""
+    tw = (state_width or STATE_WIDTH).get(state)
+    if not tw or tw >= src_w:
+        return src_w, src_h
+    return tw, int(round(src_h * tw / src_w / 2)) * 2
 
 
 def state_output_fps(native_fps, state, state_fps=None):

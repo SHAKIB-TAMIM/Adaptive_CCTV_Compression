@@ -9,7 +9,8 @@ processed, and deleted, so disk use stays at ~2 clips. For each clip:
  1. Live-node replay at the edge node's default loop rate (15 fps): the
     same per-frame logic as w3_event_recall.Runner (CLAHE + conf 0.20 in
     low light, YOLOv8n every 3rd loop frame, ROI TTL, motion fallback,
-    risk_score with the clip's REAL hour of day, RiskStateMachine).
+    risk_score with the clip's REAL hour of day, RiskStateMachine; or a
+    calibrated risk model with --risk-model, edge-node/risk_model.py).
     The runner carries over between back-to-back clips (state machine
     continuity) and resets across recording gaps.
  2. Storage, measured by actually encoding the clip (x265 veryfast, CRF 28).
@@ -55,6 +56,7 @@ sys.path.insert(0, str(ROOT / "edge-node"))
 from temporal_policy import (STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,  # noqa: E402
                              STATE_GOP_SECONDS, STATE_FPS)
 import w3_event_recall as rec  # noqa: E402
+from risk_model import load_settings  # noqa: E402
 from native_roi_encoder import merge_boxes  # noqa: E402
 
 BUCKET = "https://mevadata-public-01.s3.amazonaws.com"
@@ -129,11 +131,17 @@ def download(clip, dst):
     do not seek reliably), delete the AVI. Returns the MKV path or None."""
     tmp = str(dst) + ".part"
     for attempt in range(4):
-        r = subprocess.run(["curl", "-sS", "-f", "--retry", "3", "--max-time", "1800",
+        # Slow links (~50 KB/s shared, 2026-12-06): a 160 MB clip needs > 30
+        # min, and each retry used to restart from zero. Retries now resume
+        # the partial file (-C -), an attempt may take 3 h, and a stalled
+        # transfer (< 1 KB/s for 2 min) aborts so the loop retries. The size
+        # check below still gates every file.
+        r = subprocess.run(["curl", "-sS", "-f", "--retry", "3", "-C", "-",
+                            "--max-time", "10800", "--speed-limit", "1024", "--speed-time", "120",
                             "-o", tmp, f"{BUCKET}/{clip['key']}"])
         if r.returncode == 0 and os.path.getsize(tmp) == clip["size"]:
             mkv = Path(str(dst)).with_suffix(".mkv")
-            # one transcode: 960 px wide, LOOP_FPS, near-lossless x264 (CRF 12),
+            # one transcode: native resolution, LOOP_FPS, near-lossless x264 (CRF 12),
             # 1 s GOP for cheap seeking. This is the "camera input" for every
             # arm, so uniform and adaptive see identical frames.
             rr = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -148,7 +156,7 @@ def download(clip, dst):
 
 
 # ── live replay on one clip ─────────────────────────────────────────────
-def analyse(path, runner, det, merge_rois, risk_score, t_offset):
+def analyse(path, runner, det, merge_rois, t_offset):
     """Feed the clip to `runner` at LOOP_FPS. Returns per-loop-frame records
     (t, state, roi boxes) with t relative to clip start."""
     cap = cv2.VideoCapture(str(path))
@@ -176,7 +184,7 @@ def analyse(path, runner, det, merge_rois, risk_score, t_offset):
                 n_det[0] += 1
                 return det.detect(df, conf=0.20 if mean < 80 else 0.30)
             # Runner timestamps = global loop index / LOOP_FPS
-            runner.step(t_offset + j, frame, gray, get_det, merge_rois, risk_score)
+            runner.step(t_offset + j, frame, gray, get_det, merge_rois)
             recs.append({"t": j / LOOP_FPS, "state": runner.state,
                          "boxes": [{"bbox": r["bbox"], "priority": r.get("priority", "low")}
                                    for r in runner.rois]})
@@ -299,13 +307,24 @@ def main():
     p.add_argument("--max-clips", type=int, default=0)
     p.add_argument("--storage-every", type=int, default=3,
                    help="full storage encodes on every k-th clip; analysis on all")
+    p.add_argument("--features", default="",
+                   help="also cache per-frame risk features here (risk_features.py)")
+    p.add_argument("--risk-model", default="",
+                   help="calibrated risk-model settings (risk_model_<name>.json); "
+                        "default: the original model")
     a = p.parse_args()
+    model = load_settings(a.risk_model)
+    model_name = model["model"] if model else "original"
     out = Path(a.out) / a.camera
     work = out / "work"
     work.mkdir(parents=True, exist_ok=True)
     res_path = out / "clips.jsonl"
-    done = {json.loads(l)["key"] for l in res_path.read_text().splitlines()} \
-        if res_path.exists() else set()
+    rows = [json.loads(l) for l in res_path.read_text().splitlines()] if res_path.exists() else []
+    other = sorted({r.get("risk_model", "original") for r in rows} - {model_name})
+    if other:
+        sys.exit(f"[meva] {res_path} holds clips of risk model {other}, this run uses "
+                 f"{model_name!r}: use another --out")
+    done = {r["key"] for r in rows}
     all_clips = list_clips(a.camera, a.date)
     # 2-30 s stub files exist at recording starts; only full clips count
     clips = [c for c in all_clips if c["nominal_s"] >= 60]
@@ -317,7 +336,8 @@ def main():
 
     from detector import create_detector
     det = create_detector("yolo", str(ROOT / "models" / "yolov8n.pt"))
-    merge_rois, risk_score = rec._live_fns()
+    merge_rois, _ = rec._live_fns()
+    print(f"[meva] risk model: {model_name}" + (f" ({a.risk_model})" if model else ""), flush=True)
 
     todo = [c for c in clips if c["key"] not in done]
     fetched = {}
@@ -343,10 +363,10 @@ def main():
         t0 = time.perf_counter()
         contiguous = prev_end is not None and abs(c["start_s"] - prev_end) <= 3
         if runner is None or not contiguous:
-            runner = rec.Runner("REF", c["hour"], LOOP_FPS)
+            runner = rec.Runner("REF", c["hour"], LOOP_FPS, model=model)
             t_loop = 0
         runner.hour = c["hour"]
-        recs, src_fps, n_det = analyse(src, runner, det, merge_rois, risk_score, t_loop)
+        recs, src_fps, n_det = analyse(src, runner, det, merge_rois, t_loop)
         t_loop += len(recs)
         cap = cv2.VideoCapture(str(src))
         src_w, src_h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -365,7 +385,7 @@ def main():
                "critical_onsets": sum(1 for x, y in zip(runs, runs[1:])
                                       if y["state"] == STATE_CRITICAL),
                "bytes": {}, "bytes_by_state": {}, "storage_runs": {},
-               "storage_measured": (i % a.storage_every == 0)}
+               "storage_measured": (i % a.storage_every == 0), "risk_model": model_name}
         if runs and runs[0]["state"] == STATE_CRITICAL and not contiguous:
             row["critical_onsets"] += 1
         seg_cache = {}   # identical (state, fps, gop, res) segments encoded once
@@ -398,6 +418,20 @@ def main():
         row["wall_s"] = round(time.perf_counter() - t0, 1)
         with open(res_path, "a") as fh:
             fh.write(json.dumps(row) + "\n")
+        if a.features:
+            # Risk-calibration feature cache from the same download (task 3.5).
+            # Additive and best-effort: it re-runs the live analysis with a
+            # fresh Runner and never changes anything measured above.
+            try:
+                import risk_features as rf
+                ft = rf.extract(src, det, merge_rois, hour=c["hour"])
+                ft["meta"].update({"source": "meva", "camera": a.camera, "key": c["key"],
+                                   "start_s": c["start_s"], "hour": c["hour"],
+                                   "contiguous_with_prev": contiguous})
+                Path(a.features).mkdir(parents=True, exist_ok=True)
+                rf.save(ft, Path(a.features) / (Path(c["key"]).stem + ".json.gz"))
+            except Exception as e:
+                print(f"[meva] FEATURES FAILED {c['key']}: {e}", flush=True)
         os.remove(src)
         red = {k: round(100 * (1 - v / row["bytes"]["uniform"]), 1)
                for k, v in row["bytes"].items() if k != "uniform"} \

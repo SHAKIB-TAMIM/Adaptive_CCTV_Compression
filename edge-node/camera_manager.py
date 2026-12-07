@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """
-camera_manager.py — Multi-camera capture manager.
+camera_manager.py — Multi-camera capture manager (the node start.sh launches).
 Manages N concurrent camera capture threads, each with its own:
-  - Video capture (USB or RTSP)
+  - Video capture (USB, RTSP or IP-webcam URL)
   - YOLOv8 object detector (shared model)
-  - Risk state machine
-  - FFmpeg H.265 encoder (unique UDP port)
-  - Rolling event buffer
+  - Risk model: risk score + NORMAL/ALERT/CRITICAL state machine
+    (risk_model.RiskModel; original model, or a calibrated one with
+    --risk-model), plus the camera's audio risk (YAMNet)
+  - FFmpeg H.265 encoder (unique UDP port), decimated per state (W3)
+  - Time-based pre-event buffer and one video archive per CRITICAL event
+    (event_archive.EventArchive, hash-chained)
+
+Per camera, the analysis (scene change, CLAHE + detection every 3rd frame,
+ROI merge/TTL, motion fallback), risk model, event evidence and stored-
+stream policy are those of the single-camera node edge-node/capture_stream.py
+(the node all evaluations use), through the same shared modules
+(risk_model, temporal_policy, event_archive); evaluation/test_camera_manager.py
+checks that the two give the same states. On top: audio risk, cross-camera
+ReID, PTZ tracking, dashboard preview and heatmap.
 
 Single Socket.IO connection to server, frames tagged with camera_id.
 Usage:
-  python camera_manager.py --config ../configs/cameras.yaml
+  python camera_manager.py --config ../configs/cameras.yaml [--risk-model risk_model_learned.json]
 """
 import cv2
 import time
@@ -28,8 +39,14 @@ import yaml
 import datetime
 import collections
 import json
+import re
 import threading
 from detector import Detector
+from event_archive import EventArchive
+from risk_model import RiskModel, load_settings
+from temporal_policy import (STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
+                             StateFrameDecimator, TimeWindowBuffer,
+                             state_gop, state_output_fps, state_size)
 from reid_tracker import ReidTracker
 from ptz_controller import PtzController
 
@@ -115,14 +132,12 @@ control = {
 }
 
 # ── Risk / Event constants ──
-STATE_NORMAL = "normal"
-STATE_ALERT = "alert"
-STATE_CRITICAL = "critical"
-
-RISK_NORMAL_THRESHOLD = 0.30
-RISK_ALERT_THRESHOLD = 0.65
-RISK_CRITICAL_EXIT_THRESHOLD = 0.50
-RISK_SMOOTHING_ALPHA = 0.3  # EMA: 0.3 = responsive, 0.1 = very smooth
+# STATE_* names, risk thresholds, state machine and stored-stream policy come
+# from the shared modules (temporal_policy, risk_model), as in capture_stream.
+# The risk score is no longer EMA-smoothed (it was alpha 0.3 here only): the
+# evaluated node, the thesis and the calibration all use the raw score, and
+# hysteresis / calibrated debounce handle jitter.
+AUDIO_RISK_WEIGHT = 0.30   # audio (YAMNet) adds up to 0.30 to the original risk
 
 STATE_COMPRESSION = {
     STATE_NORMAL:   {"BG_SCALE": None,  "BG_QUALITY": None, "ROI_QUALITY": None},
@@ -130,39 +145,30 @@ STATE_COMPRESSION = {
     STATE_CRITICAL: {"BG_SCALE": 1.0,   "BG_QUALITY": 88,   "ROI_QUALITY": 100},
 }
 
-PRE_EVENT_SECONDS = 15
-POST_EVENT_SECONDS = 10
-
-GOP_CONFIG = {
-    STATE_NORMAL:   {"gop_size": 120, "keyint_min": 60},
-    STATE_ALERT:    {"gop_size": 30,  "keyint_min": 15},
-    STATE_CRITICAL: {"gop_size": 10,  "keyint_min": 5},
-}
-
-RES_CONFIG = {
-    STATE_NORMAL:   (640, 480),
-    STATE_ALERT:    (854, 480),
-    STATE_CRITICAL: (1920, 1080),
-}
+PRE_EVENT_SECONDS = 15   # seconds of original frames before a CRITICAL onset
+POST_EVENT_SECONDS = 10  # seconds after it
 
 EVENT_DIR = os.path.join(os.path.dirname(__file__), "..", "server", "events")
 
 
 class CodecEncoder:
-    """Per-camera FFmpeg H.265 encoder."""
+    """Per-camera FFmpeg encoder of the streamed video (UDP, MPEG-TS)."""
     def __init__(self, camera_id, udp_port):
         self.camera_id = camera_id
         self.udp_port = udp_port
         self.process = None
+        self.current_state = None
+        self.src_size = None
         self.current_w = 0
         self.current_h = 0
         self.current_gop = 120
         self.current_fps = 15
         self.current_codec = "libx265"
         self.current_bitrate = 2000
+        self.current_x265_params = None
         self.lock = threading.Lock()
 
-    def start(self, w, h, fps, codec, bitrate, gop_size=None):
+    def start(self, w, h, fps, codec, bitrate, gop_size=None, x265_params=None):
         self.stop()
         with self.lock:
             self.current_w = w
@@ -170,6 +176,7 @@ class CodecEncoder:
             self.current_fps = fps
             self.current_codec = codec
             self.current_bitrate = bitrate
+            self.current_x265_params = x265_params
             if gop_size is None:
                 gop_size = fps * 2
             self.current_gop = gop_size
@@ -191,11 +198,32 @@ class CodecEncoder:
                 '-bufsize', f"{bitrate*2}k",
                 '-g', str(gop_size),
                 '-keyint_min', str(keyint_min),
+                *(['-x265-params', x265_params] if x265_params and codec == 'libx265' else []),
                 '-f', 'mpegts',
                 f'udp://127.0.0.1:{self.udp_port}'
             ]
             print(f"[{self.camera_id}] FFmpeg start: port={self.udp_port}")
             self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def apply_state(self, state, native_fps, src_size=None):
+        """W3, as capture_stream's CodecManager.apply_state: one encoder restart
+        per state change, with the state's stored size (source aspect, never
+        upscaled), output frame rate (native / integer stride) and GOP in
+        seconds (NORMAL ~10 s with scenecut off). Frames are decimated to that
+        rate by the caller (StateFrameDecimator)."""
+        if src_size:
+            self.src_size = src_size
+        w, h = state_size(state, *self.src_size)
+        fps = state_output_fps(native_fps, state)
+        gop = state_gop(native_fps, state)
+        x265 = "scenecut=0" if state == STATE_NORMAL else None
+        if (state == self.current_state and w == self.current_w and h == self.current_h
+                and gop == self.current_gop and abs(fps - self.current_fps) < 1e-6):
+            return
+        print(f"[{self.camera_id}] state={state}: {w}x{h} @ {fps:.2f} fps, GOP {gop}")
+        self.current_state = state
+        self.start(w, h, fps, self.current_codec, self.current_bitrate,
+                   gop_size=gop, x265_params=x265)
 
     def write(self, frame_bytes):
         if self.process and self.process.poll() is None:
@@ -204,25 +232,6 @@ class CodecEncoder:
                     self.process.stdin.write(frame_bytes)
             except Exception:
                 pass
-
-    def set_gop(self, state):
-        config = GOP_CONFIG.get(state)
-        if not config or config["gop_size"] == self.current_gop:
-            return
-        print(f"[{self.camera_id}] GOP {self.current_gop} -> {config['gop_size']} ({state})")
-        self.start(self.current_w, self.current_h, self.current_fps,
-                   self.current_codec, self.current_bitrate, gop_size=config["gop_size"])
-
-    def set_resolution(self, state):
-        config = RES_CONFIG.get(state)
-        if not config:
-            return
-        w, h = config
-        if w == self.current_w and h == self.current_h:
-            return
-        print(f"[{self.camera_id}] Res {self.current_w}x{self.current_h} -> {w}x{h} ({state})")
-        self.start(w, h, self.current_fps, self.current_codec, self.current_bitrate,
-                   gop_size=self.current_gop)
 
     def stop(self):
         with self.lock:
@@ -238,9 +247,28 @@ class CodecEncoder:
                 self.process = None
 
 
+def audio_term(audio_risk):
+    """The audio contribution to a camera's original risk (0 .. 0.30)."""
+    return AUDIO_RISK_WEIGHT * min(max(float(audio_risk), 0.0), 1.0)
+
+
+def post_event(server_url, payload):
+    """Notify the server of a CRITICAL event. A failed post must not stop
+    the camera loop (it used to end the camera thread)."""
+    try:
+        requests.post(f"{server_url.rstrip('/')}/event", json=payload, timeout=2)
+    except Exception as e:
+        print(f"[{payload.get('camera_id', '?')}] event post error: {e}")
+
+
 class CameraThread(threading.Thread):
-    """Manages a single camera: capture, detect, compress, stream."""
-    def __init__(self, cam_cfg, detector, server_url, reid_tracker=None, use_optimizer=True):
+    """Manages a single camera: capture, detect, risk, evidence, compress, stream.
+
+    Per frame, as capture_stream.main: scene change, CLAHE + detection, ROI
+    merge/TTL, motion fallback, RiskModel step, event archives, W3 stream
+    decimation. Extra here: audio risk, ReID, PTZ, dashboard preview."""
+    def __init__(self, cam_cfg, detector, server_url, reid_tracker=None, use_optimizer=True,
+                 risk_settings=None):
         super().__init__(daemon=True)
         self.cam_cfg = cam_cfg
         self.camera_id = cam_cfg["id"]
@@ -256,17 +284,24 @@ class CameraThread(threading.Thread):
         ptz_config = cam_cfg.get("ptz")
         self.ptz = PtzController(ptz_config) if ptz_config and ptz_config.get("protocol") != "none" else None
 
+        # Risk score + state machine (original unless calibrated settings are given)
+        self.risk_model = RiskModel(risk_settings, fps=self.target_fps)
         self.surveillance_state = STATE_NORMAL
-        self.state_hysteresis_count = 0
-        self.HYSTERESIS_FRAMES = 8
-        self.POST_EVENT_FRAMES = POST_EVENT_SECONDS * self.target_fps
-        self.pre_event_buffer = collections.deque(maxlen=PRE_EVENT_SECONDS * self.target_fps)
-        self.post_event_frames_remaining = 0
-        self.event_id = None
+        # W3: analysis runs at the full loop rate; only the streamed video is
+        # decimated per state
+        self.decimator = StateFrameDecimator(self.target_fps)
+        # time-bounded, full-rate pre-event buffer of original frames; frame
+        # cap = 2x nominal as a memory guard
+        self.pre_event_buffer = TimeWindowBuffer(PRE_EVENT_SECONDS,
+                                                 max_frames=2 * PRE_EVENT_SECONDS * self.target_fps)
+        # open post-event windows: event_id -> {"until": t, "arc": EventArchive};
+        # several can be open, so a re-trigger never truncates an earlier event
+        self.post_windows = {}
+        self.archives = []        # EventArchive objects whose encode may still run
+        self._event_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(self.camera_id))
         self.prev_frame_gray = None
         self.temporal_rois = []
         self.roi_ttl = 30
-        self.smoothed_risk = 0.0  # EMA-smoothed risk score
 
         self.frame_id = 0
         self.last_send = time.time()
@@ -300,8 +335,11 @@ class CameraThread(threading.Thread):
             return
 
         h, w = frame.shape[:2]
-        self.encoder.start(w, h, self.target_fps, control['CODEC'], control['BITRATE'])
-        print(f"[{self.camera_id}] Started: {source} -> UDP port {self.encoder.udp_port}")
+        self.encoder.current_codec = control['CODEC']
+        self.encoder.current_bitrate = control['BITRATE']
+        self.encoder.apply_state(STATE_NORMAL, self.target_fps, src_size=(w, h))
+        print(f"[{self.camera_id}] Started: {source} -> UDP port {self.encoder.udp_port} "
+              f"| risk model: {self.risk_model.describe()}")
 
         # Start audio monitor (if available and not disabled)
         if _HAVE_AUDIO and not getattr(self, '_no_audio', False):
@@ -328,6 +366,7 @@ class CameraThread(threading.Thread):
             fps=self.target_fps,
             resolution=(w, h),
         )
+        os.makedirs(EVENT_DIR, exist_ok=True)
 
         try:
             while self.running:
@@ -339,29 +378,32 @@ class CameraThread(threading.Thread):
                 self.frame_id += 1
                 frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-                # Scene change
+                # Scene change (diff only when a previous frame of the same size exists)
+                diff = None
                 scene_change_score = 0.0
                 if self.prev_frame_gray is not None and self.prev_frame_gray.shape == frame_gray.shape:
                     diff = cv2.absdiff(frame_gray, self.prev_frame_gray)
                     scene_change_score = float(np.mean(diff)) / 128.0
                 self.prev_frame_gray = frame_gray
 
-                # ── Low-light enhancement (CLAHE) ──
+                # ── Low-light enhancement (CLAHE, stronger when very dark) ──
                 frame_mean = float(cv2.mean(frame_gray)[0])
-                if frame_mean < 80:
+                is_low_light = frame_mean < 80
+                if is_low_light:
+                    clip = 4.0 if frame_mean < 40 else 3.0
                     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
                     l, a, b = cv2.split(lab)
-                    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+                    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
                     l = clahe.apply(l)
                     enhanced = cv2.merge([l, a, b])
                     detect_frame = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
                 else:
                     detect_frame = frame
 
-                # Detection
+                # Detection (lower confidence in low light so weak detections survive)
                 detect_n = control.get('DETECT_EVERY_N', 3)
                 if self.frame_id % max(1, int(detect_n)) == 0:
-                    new_rois = self.detector.detect(detect_frame, conf=0.3)
+                    new_rois = self.detector.detect(detect_frame, conf=0.20 if is_low_light else 0.30)
                     self.temporal_rois = merge_rois(self.temporal_rois, new_rois, self.roi_ttl)
                 else:
                     self.temporal_rois = [tr for tr in self.temporal_rois if tr["ttl"] > 0]
@@ -369,15 +411,14 @@ class CameraThread(threading.Thread):
                         tr["ttl"] -= 1
 
                 # ── Motion fallback (night/low-light compensation) ──
-                if len(self.temporal_rois) == 0 and scene_change_score > 0.12:
-                    _, motion_mask = cv2.threshold(diff, 30, 255, cv2.THRESH_BINARY)
+                if diff is not None and len(self.temporal_rois) == 0 and scene_change_score > 0.10:
+                    _, motion_mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
                     motion_mask = cv2.erode(motion_mask, None, iterations=1)
-                    motion_mask = cv2.dilate(motion_mask, None, iterations=2)
+                    motion_mask = cv2.dilate(motion_mask, None, iterations=3)
                     contours, _ = cv2.findContours(motion_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     motion_rois = []
                     for cnt in contours:
-                        area = cv2.contourArea(cnt)
-                        if area < 500:
+                        if cv2.contourArea(cnt) < 400:
                             continue
                         x, y, cw, ch = cv2.boundingRect(cnt)
                         motion_rois.append({
@@ -414,6 +455,7 @@ class CameraThread(threading.Thread):
                         if abs(pan) > 0.05 or abs(tilt) > 0.05:
                             self.ptz.relative_move(pan, tilt, speed=0.3)
 
+                # ── Risk: score + state (risk_model), audio adds to the original risk ──
                 frame_area = max(h * w, 1)
                 roi_pixels = sum(
                     max(0, r["bbox"][2] - r["bbox"][0]) * max(0, r["bbox"][3] - r["bbox"][1])
@@ -421,68 +463,72 @@ class CameraThread(threading.Thread):
                 )
                 motion_area_frac = min(roi_pixels / frame_area, 1.0)
                 hour_now = datetime.datetime.now().hour
-                risk = risk_score(rois, motion_area_frac, hour_now, scene_change_score, self.audio_risk)
+                audio = audio_term(self.audio_risk)
+                self.surveillance_state, prev_state = self.risk_model.step(
+                    rois, motion_area_frac, hour_now, scene_change_score, frame_gray, extra_risk=audio)
+                risk = self.risk_model.risk
+                now_t = time.time()
 
-                # EMA smoothing on risk score (prevents jitter)
-                self.smoothed_risk = RISK_SMOOTHING_ALPHA * risk + (1 - RISK_SMOOTHING_ALPHA) * self.smoothed_risk
-                risk = self.smoothed_risk
-
-                # State machine
-                prev_state = self.surveillance_state
-                if risk >= RISK_ALERT_THRESHOLD:
-                    self.surveillance_state = STATE_CRITICAL
-                    self.state_hysteresis_count = self.HYSTERESIS_FRAMES
-                elif risk >= RISK_NORMAL_THRESHOLD:
-                    if self.surveillance_state == STATE_CRITICAL:
-                        if risk < RISK_CRITICAL_EXIT_THRESHOLD:
-                            self.surveillance_state = STATE_ALERT
-                            self.state_hysteresis_count = self.HYSTERESIS_FRAMES
-                    else:
-                        self.surveillance_state = STATE_ALERT
-                else:
-                    if self.surveillance_state == STATE_CRITICAL:
-                        self.surveillance_state = STATE_ALERT
-                        self.state_hysteresis_count = self.HYSTERESIS_FRAMES
-                    elif self.state_hysteresis_count > 0:
-                        self.state_hysteresis_count -= 1
-                    else:
-                        self.surveillance_state = STATE_NORMAL
-
+                # one encoder restart per state change (size, stored fps, GOP)
                 if self.surveillance_state != prev_state:
-                    self.encoder.set_gop(self.surveillance_state)
-                    self.encoder.set_resolution(self.surveillance_state)
+                    self.encoder.current_bitrate = control['BITRATE']
+                    self.encoder.apply_state(self.surveillance_state, self.target_fps)
 
-                # Critical event trigger
+                # One copy of the original frame per loop, shared by the
+                # pre-event buffer and every open event archive.
+                frame_keep = frame.copy()
+                frame_meta = {"frame_id": self.frame_id, "t": now_t,
+                              "rois": [{"bbox": list(r["bbox"]), "priority": r.get("priority")}
+                                       for r in rois],
+                              "risk": round(risk, 4)}
+                if self.risk_model.name != "original":
+                    frame_meta["score"] = round(self.risk_model.score, 4)   # CRITICAL score
+                if audio:
+                    frame_meta["audio_risk"] = round(float(self.audio_risk), 4)
+
+                # Critical event trigger: archive the pre-event buffer + post window
+                # as one background video (event_archive), notify the server
                 if prev_state != STATE_CRITICAL and self.surveillance_state == STATE_CRITICAL:
-                    self.event_id = f"event_{int(time.time() * 1000)}"
-                    print(f"[{self.camera_id}] CRITICAL: {self.event_id} risk={risk:.3f}")
-                    ev_dir = os.path.join(EVENT_DIR, self.event_id)
-                    os.makedirs(ev_dir, exist_ok=True)
-                    for idx, buf_entry in enumerate(self.pre_event_buffer):
-                        ep = os.path.join(ev_dir, f"pre_{idx:05d}.jpg")
-                        cv2.imwrite(ep, buf_entry["frame"])
-                        with open(ep.replace(".jpg", "_meta.json"), "w") as mf:
-                            json.dump({"camera_id": self.camera_id,
-                                       "frame_id": buf_entry["frame_id"],
-                                       "rois": buf_entry["rois"],
-                                       "risk": buf_entry["risk"]}, mf)
-                    requests.post(f"{self.server_url.rstrip('/')}/event", json={
+                    event_id = f"event_{int(time.time() * 1000)}_{self._event_tag}"
+                    print(f"[{self.camera_id}] CRITICAL: {event_id} risk={risk:.3f}"
+                          + ("" if self.risk_model.name == "original"
+                             else f" {self.risk_model.name} score={self.risk_model.score:.3f}"))
+                    self.archives = [x for x in self.archives if not x.done]
+                    arc = EventArchive(
+                        os.path.join(EVENT_DIR, event_id),
+                        {"event_id": event_id, "camera_id": self.camera_id,
+                         "onset_frame_id": self.frame_id, "onset_t": now_t, "risk": round(risk, 4),
+                         "hour": hour_now, "pre_seconds": PRE_EVENT_SECONDS,
+                         "post_seconds": POST_EVENT_SECONDS, "risk_model": self.risk_model.name,
+                         **({} if self.risk_model.name == "original"
+                            else {"score": round(self.risk_model.score, 4)}),
+                         **({"audio_risk": round(float(self.audio_risk), 4)} if audio else {})},
+                        fps=self.target_fps, size=(w, h), encoder=control.get('ARCHIVE_ENCODER'))
+                    self.archives.append(arc)
+                    for buf_entry in self.pre_event_buffer:
+                        arc.add(buf_entry["frame"],
+                                {k: v for k, v in buf_entry.items() if k != "frame"}, "pre")
+                    post_event(self.server_url, {
                         "camera_id": self.camera_id,
-                        "event_id": self.event_id,
+                        "event_id": event_id,
                         "risk": round(risk, 4),
                         "state": STATE_CRITICAL,
                         "frame_id": self.frame_id,
                         "hour": hour_now,
                         "num_rois": len(rois),
                         "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois]
-                    }, timeout=2)
-                    self.post_event_frames_remaining = self.POST_EVENT_FRAMES
+                    })
+                    self.post_windows[event_id] = {"until": now_t + POST_EVENT_SECONDS, "arc": arc}
 
-                if self.post_event_frames_remaining > 0 and self.event_id:
-                    ev_dir = os.path.join(EVENT_DIR, self.event_id)
-                    ep = os.path.join(ev_dir, f"post_{self.post_event_frames_remaining:05d}.jpg")
-                    cv2.imwrite(ep, frame)
-                    self.post_event_frames_remaining -= 1
+                # Post-event frames (time-based, every analysed frame) go to each open archive
+                for ev_open in list(self.post_windows):
+                    pw = self.post_windows[ev_open]
+                    pw["arc"].add(frame_keep, frame_meta, "post")
+                    if now_t >= pw["until"]:
+                        del self.post_windows[ev_open]
+                        pw["arc"].close()
+                        print(f"[{self.camera_id}] Post-event window complete: {ev_open} "
+                              f"(encoding in background)")
 
                 # Compress and encode
                 if self.use_optimizer:
@@ -508,14 +554,13 @@ class CameraThread(threading.Thread):
                     out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
                 else:
                     out_frame = recon_frame
-                self.encoder.write(out_frame.tobytes())
+                # W3: the streamed video is decimated per state; analysis is not
+                if self.decimator.keep(self.surveillance_state):
+                    self.encoder.write(out_frame.tobytes())
 
-                self.pre_event_buffer.append({
-                    "frame": frame.copy(),
-                    "frame_id": self.frame_id,
-                    "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois],
-                    "risk": round(risk, 4),
-                })
+                # Rolling pre-event buffer: original frames, every analysed frame,
+                # bounded by PRE_EVENT_SECONDS
+                self.pre_event_buffer.append(now_t, {"frame": frame_keep, **frame_meta})
 
                 # Dashboard preview
                 vis_frame = recon_frame.copy()
@@ -570,14 +615,12 @@ class CameraThread(threading.Thread):
                     except Exception:
                         pass
 
-                # Adaptive FPS
-                if self.surveillance_state == STATE_NORMAL and len(rois) == 0:
-                    current_fps = max(5, self.target_fps // 2)
-                else:
-                    current_fps = self.target_fps
-
+                # Loop pacing: analysis always runs at target_fps (W3). The old
+                # halving in NORMAL with no ROI also slowed detection and the
+                # pre-event buffer (it delayed or missed events in the W3 replay,
+                # task 2.15); quiet periods now save on the streamed video only.
                 elapsed = time.time() - self.last_send
-                sleep_time = max(0, (1.0 / current_fps) - elapsed)
+                sleep_time = max(0, (1.0 / self.target_fps) - elapsed)
                 time.sleep(sleep_time)
                 self.last_send = time.time()
 
@@ -586,6 +629,27 @@ class CameraThread(threading.Thread):
         finally:
             cap.release()
             self.encoder.stop()
+            # Evidence first: close open post windows (marked truncated) and
+            # let every event archive finish encoding.
+            for pw in self.post_windows.values():
+                pw["arc"].close(truncated=True)
+            self.post_windows = {}
+            for arc in self.archives:
+                if not arc.join(timeout=300):
+                    print(f"[{self.camera_id}] event archive {arc.dir}: encode still running at shutdown")
+
+    def request_audio_scan(self, spatial_x, spatial_y):
+        """Audio-triggered PTZ pre-positioning (ptz_audio_trigger): turn toward
+        the sound's normalised position (0..1, 0 = left / top), with the same
+        convention as visual tracking (PtzController.center_on_bbox). Called
+        from the Socket.IO thread; a camera without PTZ ignores it."""
+        if not self.ptz:
+            return
+        x = min(max(float(spatial_x), 0.0), 1.0)
+        y = min(max(float(spatial_y), 0.0), 1.0)
+        pan, tilt = self.ptz.center_on_bbox([x, y, x, y], 1.0, 1.0)
+        if pan or tilt:
+            self.ptz.relative_move(pan, tilt, speed=0.5)
 
     def stop(self):
         self.running = False
@@ -681,24 +745,8 @@ def merge_rois(existing, new_detections, ttl):
     return updated
 
 
-def risk_score(rois, motion_area_frac, hour_of_day, scene_change_score=0.0, audio_risk=0.0):
-    score = 0.0
-    for r in rois:
-        p = r.get("priority", "low")
-        if p == "high":
-            score += 0.30
-        elif p == "medium":
-            score += 0.10
-        else:
-            score += 0.03
-    score += min(float(motion_area_frac), 1.0) * 0.25
-    if hour_of_day < 6 or hour_of_day >= 22:
-        score += 0.20
-    score += min(float(scene_change_score), 1.0) * 0.15
-    score += min(len(rois) * 0.04, 0.15)
-    # Audio risk: YAMNet detections boost overall risk
-    score += min(float(audio_risk), 1.0) * 0.30
-    return min(score, 1.0)
+# The risk score (with the audio term) is risk_model.RiskModel's: risk_score
+# plus audio_term(audio_risk), capped at 1.0, as computed here before.
 
 
 # ── Socket.IO handlers ──
@@ -840,6 +888,10 @@ def main():
                         help="Auto-scan network for IP Webcam cameras and add them")
     parser.add_argument("--no-audio", action="store_true",
                         help="Disable audio monitoring (YAMNet + energy detection)")
+    parser.add_argument("--risk-model", type=str, default=None,
+                        help="calibrated risk-model settings (risk_model_<name>.json from "
+                             "evaluation/risk_calibration.py) for every camera; a camera's "
+                             "'risk_model' entry in the config overrides it; default: original")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -912,7 +964,9 @@ def main():
     threads = []
     for cam_cfg in enabled:
         print(f"Starting camera: {cam_cfg['id']} ({cam_cfg.get('name', cam_cfg['id'])})")
-        t = CameraThread(cam_cfg, detector, args.server, reid_tracker, args.use_optimizer)
+        settings = load_settings(cam_cfg.get("risk_model") or args.risk_model)
+        t = CameraThread(cam_cfg, detector, args.server, reid_tracker, args.use_optimizer,
+                         risk_settings=settings)
         t._no_audio = args.no_audio
         t.start()
         threads.append(t)
@@ -930,8 +984,8 @@ def main():
         print("\nShutting down...")
         for t in threads:
             t.stop()
-        for t in threads:
-            t.join(timeout=3)
+        for t in threads:        # long enough for open event archives to finish encoding
+            t.join(timeout=330)
         sio.disconnect()
         print("Camera manager stopped.")
 

@@ -6,7 +6,7 @@ risk-state frame-rate reduction.
 Replays the live edge-node per-frame logic offline (capture_stream.main:
 frame-diff scene change, CLAHE + conf 0.20 in low light, YOLO every
 DETECT_EVERY_N loop frames, ROI TTL merge/decay, motion fallback,
-risk_score, temporal_policy.RiskStateMachine) on recorded clips, under
+risk_model.RiskModel = risk_score + RiskStateMachine by default) on recorded clips, under
 four frame-rate policies, in one decode pass with shared detections:
 
   REF        analysis at native fps            (reference event list)
@@ -50,8 +50,9 @@ ROOT = BASE.parent
 sys.path.insert(0, str(ROOT / "edge-node"))
 
 from temporal_policy import (  # noqa: E402
-    RiskStateMachine, TimeWindowBuffer, buffer_integrity, state_stride,
+    TimeWindowBuffer, buffer_integrity, state_stride,
     STATE_NORMAL, STATE_CRITICAL)
+from risk_model import RiskModel  # noqa: E402  (score + state machine of the live node)
 
 SRC = ROOT / "experiments" / "phase2_w2w3_20261116" / "sources"
 CLIPS = [
@@ -86,11 +87,16 @@ def _live_fns():
 
 
 class Runner:
-    """One policy x hour replay of the live per-frame logic."""
+    """One policy x hour replay of the live per-frame logic.
 
-    def __init__(self, policy, hour, fps):
+    `model` is a risk-model settings dict (risk_model.load_settings); None =
+    the original model. After each step, `last` holds the frame's original
+    risk, CRITICAL score, ROI area fraction and scene change."""
+
+    def __init__(self, policy, hour, fps, model=None):
         self.policy, self.hour, self.fps = policy, hour, fps
-        self.sm = RiskStateMachine()
+        self.rm = RiskModel(model, fps)
+        self.last = {}
         self.state = STATE_NORMAL
         self.rois = []
         self.prev_gray = None
@@ -115,7 +121,7 @@ class Runner:
             step = state_stride(self.fps, self.state)
         self.next_idx = idx + step
 
-    def step(self, idx, frame, gray, get_det, merge_rois, risk_score):
+    def step(self, idx, frame, gray, get_det, merge_rois):
         t = idx / self.fps
         self.loop_id += 1
         diff = None
@@ -146,8 +152,9 @@ class Runner:
         h, w = gray.shape
         px = sum(max(0, r["bbox"][2] - r["bbox"][0]) * max(0, r["bbox"][3] - r["bbox"][1])
                  for r in self.rois)
-        risk = risk_score(self.rois, min(px / max(h * w, 1), 1.0), self.hour, scene)
-        self.state, prev = self.sm.step(risk)
+        area = min(px / max(h * w, 1), 1.0)
+        self.state, prev = self.rm.step(self.rois, area, self.hour, scene, gray)
+        self.last = {"risk": self.rm.risk, "score": self.rm.score, "area": area, "scene": scene}
         self.timeline.append((t, self.state))
         # event archive bookkeeping (pre buffer fed with every analysed frame)
         if prev != STATE_CRITICAL and self.state == STATE_CRITICAL:
@@ -185,7 +192,7 @@ def episodes(timeline, end_t):
     return eps
 
 
-def run_clip(path, detector, merge_rois, risk_score, det_dir=None):
+def run_clip(path, detector, merge_rois, det_dir=None):
     cap = cv2.VideoCapture(str(path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     runners = {(p, h): Runner(p, h, fps) for p in POLICIES for h in HOURS}
@@ -216,7 +223,7 @@ def run_clip(path, detector, merge_rois, risk_score, det_dir=None):
                     n_det[0] += 1
                 return [dict(d) for d in det_cache[i]]
             for r in active:
-                r.step(idx, frame, gray, get_det, merge_rois, risk_score)
+                r.step(idx, frame, gray, get_det, merge_rois)
         idx += 1
     cap.release()
     if dpath:
@@ -266,12 +273,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     from detector import create_detector
     det = create_detector("yolo", str(ROOT / "models" / "yolov8n.pt"))
-    merge_rois, risk_score = _live_fns()
+    merge_rois, _ = _live_fns()
     clips = CLIPS if not a.clips else [c for c in CLIPS if c.stem in a.clips.split(",")]
     t0 = time.perf_counter()
     rows, arcs = [], []
     for c in clips:
-        r, ar = run_clip(c, det, merge_rois, risk_score, det_dir=out)
+        r, ar = run_clip(c, det, merge_rois, det_dir=out)
         rows += r
         arcs += ar
     with open(out / "recall.csv", "w", newline="") as fh:

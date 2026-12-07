@@ -4,8 +4,12 @@ forensic_chain.py — SHA256 hash-chain integrity for event archives (U6).
 
 Beaten by: Ma 2016 lossless ROI recovery, Kanwal 2020 hash+stego chain.
 This module does NOT claim lossless recovery or admissibility.
-It provides tamper-evident logging: each pre_/post_ frame + meta is hashed
-and linked to the previous hash, plus a manifest.json per event.
+It provides tamper-evident logging: each archive file is hashed and linked
+to the previous hash, plus a manifest.json per event. Two archive layouts
+are covered: legacy JPEG archives (pre_*.jpg, pre_*_meta.json, post_*.jpg)
+and video archives from edge-node/event_archive.py (archive.mp4,
+frames.jsonl, event.json; task 2.17). Verification reads the file list
+stored in the manifest, so old manifests keep verifying unchanged.
 
 Usage:
     from forensic_chain import write_manifest, verify_event
@@ -31,13 +35,18 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+EVENT_FILE_PATTERNS = (
+    "pre_*.jpg", "pre_*_meta.json", "post_*.jpg",       # legacy JPEG archives
+    "archive.mp4", "frames.jsonl", "event.json",        # video archives (2.17)
+)
+
+
 def collect_event_files(event_dir):
-    files = []
-    for pat in ("pre_*.jpg", "pre_*_meta.json", "post_*.jpg"):
-        files.extend(glob.glob(os.path.join(event_dir, pat)))
-    # deterministic order: pre_*.jpg, pre_*_meta.json, post_*.jpg each sorted
-    files = sorted(files)
-    return files
+    files = set()
+    for pat in EVENT_FILE_PATTERNS:
+        files.update(glob.glob(os.path.join(event_dir, pat)))
+    # deterministic order: sorted by path
+    return sorted(files)
 
 
 def write_manifest(event_dir):

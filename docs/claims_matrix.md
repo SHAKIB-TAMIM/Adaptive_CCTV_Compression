@@ -38,9 +38,9 @@ Phases 1–3 evidence: `experiments/phase{1,2,3}_*` (git `7e08016`).
 | C25 | NORMAL config (mild offsets) ROI-PSNR BD-rate | −21.92 / −33.70 / −64.64 % (highway / pedestrians / night); global +23.40 / +19.30 / −1.62 %, empty −6.66 % | `static_rd/bd_rate.csv` | same | 8e4b5a6 |
 | C26 | W1 default offsets over-aggressive on static scenes | S3-normal global BD +218.32 % (highway), +482.19 % (pedestrians) | `static_rd/bd_rate.csv` | same | 8e4b5a6 |
 | C27 | CRITICAL event recall under W3 temporal policy | 65/65 (100 %), 0.0 s onset delay; legacy 59/65, coupled 42/65 | `event_recall/summary.json`, `recall.csv` | `evaluation/w3_event_recall.py` | 8e4b5a6 |
-| C28 | Event archive integrity under W3 | pre 65/65, post 65/65 full-rate & full-span | `event_recall/archives.json` | same | 8e4b5a6 |
-| C29 | Per-state stored rates (CRF 28) | see `state_rates/state_rates.csv` (e.g. highway 174.1 uniform → 65.7 NORMAL kbps) | `state_rates/state_rates.csv` | `evaluation/w3_state_rates.py` | 8e4b5a6 |
-| C30 | 24 h storage reduction (measured rates × ASSUMED occupancy) | quiet profile 55.3–72.1 %, busy 33.3–52.2 %; ceiling 58.2–74.8 % | `state_rates/storage_24h.csv`, `occupancy_sweep.csv` | same + `storage_duty_cycle.py` | 8e4b5a6 |
+| C28 | Event archive integrity under W3 (offline replay of archive timestamps; the live archive format is H.264 since 2.17, see C45) | pre 65/65, post 65/65 full-rate & full-span | `event_recall/archives.json` | same | 8e4b5a6 |
+| C29 | Per-state stored rates (CRF 28; continuous stream only, event archives excluded — see C44–C46) | see `state_rates/state_rates.csv` (e.g. highway 174.1 uniform → 65.7 NORMAL kbps) | `state_rates/state_rates.csv` | `evaluation/w3_state_rates.py` | 8e4b5a6 |
+| C30 | 24 h storage reduction (measured rates × ASSUMED occupancy; excl. event archives — see C46) | quiet profile 55.3–72.1 %, busy 33.3–52.2 %; ceiling 58.2–74.8 % | `state_rates/storage_24h.csv`, `occupancy_sweep.csv` | same + `storage_duty_cycle.py` | 8e4b5a6 |
 
 ### Phase 2 completion (2026-11-17…27) — G1/G3, tasks 2.6, 2.10, 2.16 — evidence `experiments/g1_calibration_20261117/` (C31–C39) and `experiments/phase2_live_roi_20261127/` (C40–C43), see their SUMMARY.md; code uncommitted (new files)
 
@@ -62,12 +62,21 @@ Held-out TEST split, 8 static scenes; candidates pre-registered in `PREREGISTRAT
 | C42 | Live (UDP) encoder restarts, optimizer on | before fix 184 / 192 starts per run (≈ 1 per 2 CRITICAL frames; pre-existing since 5d42689); after fix 10 / 16 (startup + 1 per state change + ≤ 1 retune per 2 s) | before: `run.log`, `pedestrians/run.log` ("Starting:" lines); after: `fixed_*/summary.json` (`encoder_starts`) | same | uncommitted |
 | C43 | RateAllocator per-frame cost: O(n²) → O(n) in ROIs, outputs unchanged | `build_rd_model`/`allocate` bit-identical on 400/400 randomized cases vs frozen pre-fix copy; 25-ROI crowd 846.5 → 30.9 ms/frame; live crowd excerpt (120 frames, cProfile, CPU shared with MEVA): complexity calls 76,373 → 2,851, wall 267.5 → 160.2 s, recordings bit-identical | `experiments/phase2_live_roi_20261127/profile_crowd/allocator_equivalence.txt`, `prof.out`, `prof_after.out`, `run*/summary.json` | `evaluation/test_rate_allocator_equivalence.py`, `evaluation/live_roi_smoke.py` | uncommitted |
 
+### Task 2.17 (2026-12-06) — event archives — evidence `experiments/archive_cost_20261206/` (see SUMMARY.md); code uncommitted
+
+| # | Claim | Value | Evidence file | Producing script | Commit |
+|---|-------|-------|---------------|------------------|--------|
+| C44 | Event-archive size per CRITICAL onset (25 s = 15 s pre + 10 s post at 15 fps; MEVA 1080p; 3 windows per camera) | legacy q95 JPEG: G299 300.2 MB, G423 116.5 MB; video (x264 CRF 18 veryfast, 2 s closed GOP, fragmented MP4): G299 13.9 MB, G423 11.5 MB (21.6× / 10.1× smaller); PSNR to source JPEG 43.1 / 46.9 dB, video 40.2 / 41.7 dB | `results.json` (`per_onset`) | `evaluation/archive_cost.py` | uncommitted |
+| C45 | Live node with video event archives (real node end to end, CDnet pedestrians) | all checks pass; 2/2 CRITICAL onsets → 2 archives, both verify (hash chain; 218 / 145 frames decoded = listed); no frame-id gaps; pre 15.15 / 14.71 s, post 10.14 / 10.01 s from the onset frame. Unit tests 7/7 incl. tamper (clip byte, metadata edit, deletion) and crash (killed encoder leaves the completed 2 s fragments decodable) | `live_smoke_pedestrians/summary.json`; `evaluation/test_event_archive.py` | `evaluation/live_roi_smoke.py` | uncommitted |
+| C46 | W3 storage cut with the event-archive term (MEVA storage-measured clips, current risk model; G299 interim, 8 clips) | G423 (68.6 onsets/h): tuned 63.7 % → +JPEG −3446 % / +video −282 %; design 51.0 % → −3459 % / −295 %. G299 (14.0/h): tuned 6.9 % → −410 % / −12.4 %; design −41.1 % → −458 % / −60.4 %. Video-archive cost per onset/h: 5.0 % (G423) / 1.4 % (G299) of uniform | `results.json` (`storage`) | `evaluation/archive_cost.py` | uncommitted |
+
 ## Demoted / superseded (must NOT appear as findings)
 - +67.72% / +73.39% ROI-PSNR BD-rate; +116.27% / +87.14% global BD-rate (v4 regime)
 - 31.5 dB vs 34.7 dB matched-bitrate ROI-PSNR (v4 regime)
 - 10,812 s / 33 encodes (v4 run shape)
 - `storage_duty_cycle.py` built-in scenarios (placeholder rates, e.g. "quiet_corridor") — never measured
 - C30 must always carry "assumed occupancy" until task 2.14 supplies real 24 h state timelines
+- W3 storage cuts without the event-archive term (C30, MEVA 51.0 / 63.7 %, G2 interim) must be labelled "continuous stream only, excl. event archives"; with archives see C46 (2.17)
 - 87.95% / 83.15% BD-rate reduction, >95% recall, 20.4 FPS, 217 kbps, 0.913 SSIM (exploratory regimes)
 
 ## Rules

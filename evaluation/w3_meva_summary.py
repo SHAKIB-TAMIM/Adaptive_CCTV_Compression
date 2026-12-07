@@ -31,6 +31,27 @@ import numpy as np
 STATES = ("normal", "alert", "critical")
 
 
+def by_hour(rows, arms):
+    """Occupancy, CRITICAL onsets/h and storage cut per hour of day (cut =
+    ratio estimator over that hour's storage-measured clips)."""
+    out = {}
+    for h in sorted({r["hour"] for r in rows}):
+        rr = [r for r in rows if r["hour"] == h]
+        dur = sum(r["duration_s"] for r in rr)
+        m = [r for r in rr if r.get("storage_measured") and "uniform" in r["bytes"]]
+        u = sum(r["bytes"]["uniform"] for r in m)
+        out[str(h)] = {
+            "clips": len(rr), "minutes": round(dur / 60, 1),
+            "occupancy_pct": {s: round(100 * sum(r["state_seconds"][s] for r in rr) / dur, 2)
+                              for s in STATES},
+            "critical_onsets_per_hour": round(sum(r["critical_onsets"] for r in rr) / (dur / 3600), 1),
+            "storage_clips": len(m),
+            "storage_cut_pct": {a: round(100 * (1 - sum(r["bytes"][a] for r in m) / u), 2)
+                                for a in arms} if u else {},
+        }
+    return out
+
+
 def summarise(rows, arms):
     dur = sum(r["duration_s"] for r in rows)
     occ = {s: sum(r["state_seconds"][s] for r in rows) for s in STATES}
@@ -45,6 +66,7 @@ def summarise(rows, arms):
         if dur else None,
         "clips_storage_measured": len(meas), "hours_storage_measured": round(mdur / 3600, 3),
         "occupancy_pct_measured": {s: round(100 * mocc[s] / mdur, 2) for s in STATES} if mdur else {},
+        "by_hour": by_hour(rows, arms),
         "arms": {},
     }
     if not meas:

@@ -29,6 +29,14 @@ Checks:
      regions exactly when boxes were pushed during them;
   4. ROI-PSNR / background-PSNR / bytes, ROI offsets vs neutral, on every
      3rd pushed frame (ROI = union of the boxes pushed with that frame).
+  5. event archives (task 2.17, video format): each verifies (hash chain +
+     clip decodes to the frames listed), holds every analysed frame from
+     the pre-buffer through the post window without frame_id gaps, the pre
+     part spans min(15 s, time since the first frame) and the post part
+     10 s (unless cut short at shutdown); bytes per event are reported.
+  6. risk model (task 3.5): with --risk-model the node runs that calibrated
+     model; every event records the model's name, and with a calibrated
+     model every archived frame carries its CRITICAL score.
 
 Usage:
   python3 evaluation/live_roi_smoke.py --out experiments/phase2_live_roi_20261127
@@ -143,13 +151,56 @@ def decode_all(seg_dir, segs, want):
     return frames, i
 
 
+def check_archives(ev_root, pre_s, post_s):
+    """Check 5: every event archive the node wrote (video format, 2.17)."""
+    from event_archive import verify_archive
+    out = []
+    if not ev_root.exists():
+        return out
+    for d in sorted(p for p in ev_root.iterdir() if p.is_dir()):
+        ok, rep = verify_archive(str(d))
+        ev = json.loads((d / "event.json").read_text()) if (d / "event.json").exists() else {}
+        lines = [json.loads(l) for l in (d / "frames.jsonl").read_text().splitlines()] \
+            if (d / "frames.jsonl").exists() else []
+        pre = [l for l in lines if l["part"] == "pre"]
+        post = [l for l in lines if l["part"] == "post"]
+        ids = [l["frame_id"] for l in lines]
+        onset = ev.get("onset_t", 0.0)
+        fp = 1.0 / max(ev.get("fps_nominal", 15.0), 1e-6)
+        pre_span = (onset - pre[0]["t"]) if pre else 0.0
+        post_span = (post[-1]["t"] - post[0]["t"]) if post else 0.0
+        # full 15 s (less one loop period, 2 nominal periods + 0.5 s slack for
+        # a slow loop), or back to the node's first analysed frame (id 1)
+        pre_ok = (pre_span >= pre_s - 2 * fp - 0.5 or pre[0]["frame_id"] == 1) if pre \
+            else ev.get("onset_frame_id") == 1
+        c = {"event": d.name, "chain_and_content_ok": ok, "status": ev.get("status"),
+             "frames": ev.get("frames"), "decoded": rep.get("decoded"),
+             "risk_model": ev.get("risk_model"), "lines": len(lines),
+             "lines_with_score": sum(1 for l in lines if "score" in l),
+             "no_frame_id_gaps": ids == list(range(ids[0], ids[0] + len(ids))) if ids else False,
+             "pre_span_s": round(pre_span, 2), "pre_span_ok": pre_ok,
+             "post_starts_at_onset": bool(post) and post[0]["frame_id"] == ev.get("onset_frame_id"),
+             "post_span_s": round(post_span, 2),
+             "post_span_ok": ev.get("post_truncated") or post_span >= post_s - 2 * fp,
+             "post_truncated": ev.get("post_truncated"),
+             "bytes": {f.name: f.stat().st_size for f in d.iterdir()},
+             "encode_s": ev.get("encode_s")}
+        c["ok"] = all(c[k] for k in ("chain_and_content_ok", "no_frame_id_gaps", "pre_span_ok",
+                                     "post_starts_at_onset", "post_span_ok"))
+        out.append(c)
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", required=True)
     p.add_argument("--input", default=None,
                    help="replay this clip (native size, 15 fps) instead of the default "
                         "empty -> crowd -> empty input")
+    p.add_argument("--risk-model", default=None,
+                   help="calibrated risk-model settings for the node (default: original)")
     a = p.parse_args()
+    risk_settings = str(Path(a.risk_model).resolve()) if a.risk_model else None
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     inp = out / "input.mp4"
@@ -238,6 +289,10 @@ def main():
     cs.EVENT_DIR = str(out / "events")
     cs.control["RECORD_DIR"] = str(out / "rec_roi")
     cs.control["model_path"] = str(ROOT / "models" / "yolov8n.pt")
+    from risk_model import load_settings
+    model_name = (load_settings(risk_settings) or {}).get("model", "original")
+    if risk_settings:
+        cs.control["RISK_MODEL"] = risk_settings
     for d in ("rec_roi", "rec_neutral", "events"):
         if (out / d).exists():
             raise SystemExit(f"{out / d} exists: use a fresh --out")
@@ -262,7 +317,9 @@ def main():
     tee = tee_ref["tee"]
 
     # ---- verification ------------------------------------------------------
-    res = {"input": str(inp.relative_to(ROOT)), "frames_read": reads["n"], "wall_s": round(wall, 1),
+    res = {"input": str(inp.relative_to(ROOT)), "risk_model": model_name,
+           "risk_model_settings": risk_settings,
+           "frames_read": reads["n"], "wall_s": round(wall, 1),
            "stub_server": stub, "pushed": tee.n, "push_size_mismatches": tee.size_errors,
            "state_changes": tee.states, "recorder_errors": tee.errors + tee.neutral.errors,
            "encoder_starts": len(starts), "state_change_count": len(tee.states) - 1,
@@ -328,6 +385,8 @@ def main():
             "bytes": sum(c["bytes"] for c in seg_checks), "by_state": by_state,
             "segments_detail": seg_checks}
     res["arms"] = arms
+    res["archive_checks"] = check_archives(out / "events", cs.PRE_EVENT_SECONDS,
+                                           cs.POST_EVENT_SECONDS)
     r, n = arms["roi"], arms["neutral"]
     res["checks"] = {
         "accounting_roi": r["frames_in_segments"] == tee.n == r["frames_decoded"],
@@ -341,6 +400,15 @@ def main():
         # startup + one per state change + rate-limited bitrate retunes
         "encoder_restarts_bounded": len(starts) <= 1 + (len(tee.states) - 1)
         + int(wall // getattr(cs, "BITRATE_RESTART_MIN_S", 2.0)) + 1,
+        "event_archives_ok": all(e["ok"] for e in res["archive_checks"]),
+        "one_archive_per_critical_onset": len(res["archive_checks"]) == sum(
+            1 for x, y in zip(tee.states, tee.states[1:])
+            if y["state"] == STATE_CRITICAL and x["state"] != STATE_CRITICAL)
+        + int(bool(tee.states) and tee.states[0]["state"] == STATE_CRITICAL),
+        "archives_record_risk_model": all(
+            e["risk_model"] == model_name
+            and (model_name == "original" or e["lines_with_score"] == e["lines"])
+            for e in res["archive_checks"]),
     }
     res["roi_vs_neutral"] = {
         s: {"roi_psnr_gain_db": None if r["by_state"][s]["roi_psnr"] is None else
@@ -354,7 +422,8 @@ def main():
     (out / "summary.json").write_text(json.dumps(res, indent=1, default=list))
     print(json.dumps({k: res[k] for k in ("frames_read", "pushed", "wall_s", "encoder_starts",
                                           "state_change_count", "checks",
-                                          "roi_vs_neutral", "recorder_errors")}, indent=1))
+                                          "roi_vs_neutral", "recorder_errors",
+                                          "archive_checks")}, indent=1))
     ok = all(v for k, v in res["checks"].items() if k != "states_visited")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

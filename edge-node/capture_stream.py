@@ -28,8 +28,11 @@ from detector import Detector
 from temporal_policy import (  # W3: risk-state temporal adaptation
     STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
     RISK_NORMAL_THRESHOLD, RISK_ALERT_THRESHOLD, RISK_CRITICAL_EXIT_THRESHOLD,
-    HYSTERESIS_FRAMES, RiskStateMachine, StateFrameDecimator, TimeWindowBuffer,
-    state_output_fps, state_gop)
+    HYSTERESIS_FRAMES, StateFrameDecimator, TimeWindowBuffer,
+    state_output_fps, state_gop, STATE_WIDTH, state_size as policy_state_size)
+# Risk score + state machine (original, or calibrated with --risk-model).
+# risk_score stays importable from here for the evaluation scripts.
+from risk_model import RiskModel, risk_score  # noqa: F401
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from evaluation.rate_allocator import RateAllocator, RegionOfInterest
 
@@ -154,15 +157,13 @@ class CodecManager:
         STATE_CRITICAL: (1920, 1080),
     }
     # W3/2.6: stored width per state; height follows the source aspect and
-    # the source is never upscaled (None = native, CRITICAL = full res)
-    STATE_WIDTH = {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: None}
+    # the source is never upscaled (None = native, CRITICAL = full res).
+    # Defined in temporal_policy, shared with camera_manager.
+    STATE_WIDTH = STATE_WIDTH
 
     @classmethod
     def state_size(cls, state, src_w, src_h):
-        tw = cls.STATE_WIDTH.get(state)
-        if not tw or tw >= src_w:
-            return src_w, src_h
-        return tw, int(round(src_h * tw / src_w / 2)) * 2
+        return policy_state_size(state, src_w, src_h, cls.STATE_WIDTH)
 
     def __init__(self):
         self.process = None
@@ -514,51 +515,8 @@ def merge_rois(existing, new_detections, ttl):
     return updated
 
 
-def risk_score(rois, motion_area_frac, hour_of_day, scene_change_score=0.0):
-    """
-    Compute a normalized risk score [0.0, 1.0] for the current frame.
+# risk_score moved to risk_model.py (imported above, unchanged).
 
-    Inputs:
-      - rois             : list of ROI dicts with 'priority' field
-      - motion_area_frac : fraction of frame pixels covered by ROI bounding boxes (0.0–1.0)
-      - hour_of_day      : integer hour 0–23 (used for after-hours weighting)
-      - scene_change_score: normalized frame-to-frame diff magnitude (0.0–1.0)
-
-    Scoring logic:
-      - Each HIGH-priority object (person) contributes 0.30
-      - Each MEDIUM-priority object (vehicle) contributes 0.10
-      - Each LOW-priority object contributes 0.03
-      - Motion area fraction contributes up to 0.25
-      - After-hours period (22:00–06:00) adds a flat 0.20 bonus
-      - Scene change magnitude contributes up to 0.15
-      - ROI density (count) adds up to 0.15
-    """
-    score = 0.0
-
-    # Object presence
-    for r in rois:
-        p = r.get("priority", "low")
-        if p == "high":
-            score += 0.30
-        elif p == "medium":
-            score += 0.10
-        else:
-            score += 0.03
-
-    # Motion intensity (area fraction)
-    score += min(float(motion_area_frac), 1.0) * 0.25
-
-    # After-hours bonus (10 PM – 6 AM)
-    if hour_of_day < 6 or hour_of_day >= 22:
-        score += 0.20
-
-    # Scene change magnitude
-    score += min(float(scene_change_score), 1.0) * 0.15
-
-    # ROI density bonus (more objects = more suspicious)
-    score += min(len(rois) * 0.04, 0.15)
-
-    return min(score, 1.0)
 
 def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera_0", udp_port=1234, use_optimizer=True):
     control['CAMERA_ID'] = camera_id
@@ -613,7 +571,9 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
 
     # ── Risk / Event State Machine ──
     surveillance_state   = STATE_NORMAL
-    state_machine        = RiskStateMachine()
+    # original model unless a calibrated settings file is given (--risk-model)
+    risk_model           = RiskModel.load(control.get('RISK_MODEL'), fps=target_fps)
+    print(f"[risk-model] {risk_model.describe()}")
     # W3: time-bounded, full-rate pre-event buffer (independent of the
     # stored frame rate); frame cap = 2x nominal as a memory guard.
     pre_event_buffer     = TimeWindowBuffer(PRE_EVENT_SECONDS,
@@ -627,6 +587,10 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     event_id             = None
     prev_frame_gray      = None
     os.makedirs(EVENT_DIR, exist_ok=True)
+    # 2.17: event evidence is encoded as one video per event in the
+    # background (event_archive.py) instead of per-frame JPEGs in the loop.
+    from event_archive import EventArchive
+    archives             = []   # EventArchive objects whose encode may still run
 
     # Read first frame to get dimensions
     ret, frame = cap.read()
@@ -754,11 +718,12 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             motion_area_frac = min(roi_pixels / frame_area, 1.0)
 
             # ── Risk Engine ──
+            # Score + state transition (risk_model; original = risk_score +
+            # RiskStateMachine with hysteresis, as before)
             hour_now = datetime.datetime.now().hour
-            risk = risk_score(rois, motion_area_frac, hour_now, scene_change_score)
-
-            # State machine transition with hysteresis (temporal_policy)
-            surveillance_state, prev_state = state_machine.step(risk)
+            surveillance_state, prev_state = risk_model.step(
+                rois, motion_area_frac, hour_now, scene_change_score, frame_gray)
+            risk = risk_model.risk
             now_t = time.time()
 
             # ── Risk-aware compression profile ──
@@ -792,22 +757,39 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                                        codec_manager.current_h, codec_manager.current_fps,
                                        codec_manager.current_gop)
 
+            # One copy of the original frame per loop, shared by the
+            # pre-event buffer and any open event archive (never modified).
+            frame_keep = frame.copy()
+            frame_meta = {"frame_id": frame_id, "t": now_t,
+                          "rois": [{"bbox": list(r["bbox"]), "priority": r.get("priority")}
+                                   for r in rois],
+                          "risk": round(risk, 4)}
+            if risk_model.name != "original":
+                frame_meta["score"] = round(risk_model.score, 4)   # CRITICAL score
+
             # Trigger actions on transition into CRITICAL
             if prev_state != STATE_CRITICAL and surveillance_state == STATE_CRITICAL:
                 event_id = f"event_{int(time.time() * 1000)}"
-                print(f"[RISK] \u26a0 CRITICAL EVENT: {event_id} | risk={risk:.3f} | hour={hour_now}")
+                print(f"[RISK] \u26a0 CRITICAL EVENT: {event_id} | risk={risk:.3f} | hour={hour_now}"
+                      + ("" if risk_model.name == "original"
+                         else f" | {risk_model.name} score={risk_model.score:.3f}"))
 
-                # Dump rolling pre-event buffer to disk (full-rate frames)
-                ev_dir = os.path.join(EVENT_DIR, event_id)
-                os.makedirs(ev_dir, exist_ok=True)
-                for idx, buf_entry in enumerate(pre_event_buffer):
-                    ep = os.path.join(ev_dir, f"pre_{idx:05d}.jpg")
-                    cv2.imwrite(ep, buf_entry["frame"])
-                    with open(ep.replace(".jpg", "_meta.json"), "w") as mf:
-                        json.dump({"frame_id": buf_entry["frame_id"],
-                                   "t": buf_entry.get("t"),
-                                   "rois": buf_entry["rois"],
-                                   "risk": buf_entry["risk"]}, mf)
+                # Hand the rolling pre-event buffer (full-rate, original
+                # frames) to a background video encode for this event.
+                archives = [a for a in archives if not a.done]
+                arc = EventArchive(
+                    os.path.join(EVENT_DIR, event_id),
+                    {"event_id": event_id, "camera_id": camera_id,
+                     "onset_frame_id": frame_id, "onset_t": now_t, "risk": round(risk, 4),
+                     "hour": hour_now, "pre_seconds": PRE_EVENT_SECONDS,
+                     "post_seconds": POST_EVENT_SECONDS, "risk_model": risk_model.name,
+                     **({} if risk_model.name == "original"
+                        else {"score": round(risk_model.score, 4)})},
+                    fps=target_fps, size=(w, h), encoder=control.get('ARCHIVE_ENCODER'))
+                archives.append(arc)
+                for buf_entry in pre_event_buffer:
+                    arc.add(buf_entry["frame"],
+                            {k: v for k, v in buf_entry.items() if k != "frame"}, "pre")
 
                 # Notify server
                 post_event_to_server(server_url, {
@@ -820,27 +802,20 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     "num_rois": len(rois),
                     "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois]
                 })
-                post_windows[event_id] = {"until": now_t + POST_EVENT_SECONDS, "idx": 0}
+                post_windows[event_id] = {"until": now_t + POST_EVENT_SECONDS, "arc": arc}
 
-            # Save post-event frames to event archive (time-based window,
-            # every analysed frame - not subject to storage decimation)
+            # Post-event frames go to each open event archive (time-based
+            # window, every analysed frame - not subject to storage
+            # decimation). Closing a window only signals the encoder; the
+            # clip, event.json and the U6 tamper-evident manifest (not a
+            # lossless/admissibility proof) finish in the background.
             for ev_open in list(post_windows):
                 pw = post_windows[ev_open]
-                ev_dir = os.path.join(EVENT_DIR, ev_open)
-                ep = os.path.join(ev_dir, f"post_{pw['idx']:05d}.jpg")
-                cv2.imwrite(ep, frame)
-                pw["idx"] += 1
+                pw["arc"].add(frame_keep, frame_meta, "post")
                 if now_t >= pw["until"]:
                     del post_windows[ev_open]
-                    print(f"[RISK] Post-event buffer complete: {ev_open}")
-                    # U6: tamper-evident manifest (not lossless/admissibility proof)
-                    try:
-                        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "evaluation"))
-                        from forensic_chain import write_manifest
-                        m = write_manifest(ev_dir)
-                        print(f"[forensic-chain] manifest: {m['files']} files tip={m['tip'][:12]}...")
-                    except Exception as e:
-                        print(f"[forensic-chain] manifest failed: {e}")
+                    pw["arc"].close()
+                    print(f"[RISK] Post-event window complete: {ev_open} (encoding in background)")
 
             # ── Compose frame with effective parameters ──
             recon_frame = reconstruct_background_with_rois(
@@ -867,13 +842,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
 
             # Maintain rolling pre-event buffer (original full-res frames,
             # every analysed frame, bounded by PRE_EVENT_SECONDS)
-            pre_event_buffer.append(now_t, {
-                "frame":    frame.copy(),
-                "frame_id": frame_id,
-                "t":        now_t,
-                "rois":     [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois],
-                "risk":     round(risk, 4)
-            })
+            pre_event_buffer.append(now_t, {"frame": frame_keep, **frame_meta})
 
             # ── Dashboard preview with ROI boxes + risk overlay ──
             vis_frame = recon_frame.copy()
@@ -967,6 +936,13 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         codec_manager.stop()
         if recorder:
             recorder.close()
+        # Evidence first: finish every event archive (open post windows are
+        # cut short and marked truncated) before shutting down.
+        for pw in post_windows.values():
+            pw["arc"].close(truncated=True)
+        for arc in archives:
+            if not arc.join(timeout=300):
+                print(f"[event-archive] {arc.dir}: encode still running at shutdown")
         sio.disconnect()
 
 if __name__ == "__main__":
@@ -983,6 +959,9 @@ if __name__ == "__main__":
     parser.add_argument("--record-dir", type=str, default=None,
                         help="2.6: also record the stored stream as encoder-native ROI "
                              "segments (closed GOPs) under <dir>/<camera-id>/")
+    parser.add_argument("--risk-model", type=str, default=None,
+                        help="3.5: calibrated risk-model settings (risk_model_<name>.json from "
+                             "evaluation/risk_calibration.py); default: original model")
     parser.add_argument("--use-optimizer", action="store_true", default=True,
                         help="Enable Lagrangian RD optimizer (default: enabled)")
     parser.add_argument("--no-optimizer", dest="use_optimizer", action="store_false",
@@ -990,4 +969,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.record_dir:
         control['RECORD_DIR'] = args.record_dir
+    if args.risk_model:
+        control['RISK_MODEL'] = args.risk_model
     main(args.server, args.cam, args.fps, args.config, args.camera_id, args.udp_port, args.use_optimizer)

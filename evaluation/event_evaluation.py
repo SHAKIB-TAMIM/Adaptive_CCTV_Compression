@@ -80,6 +80,66 @@ def load_image_gray(path):
     return img, cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 
+class EventFrames:
+    """Frames of one event archive in either layout.
+
+    legacy (JPEG): pre_XXXXX.jpg + pre_XXXXX_meta.json, post_XXXXX.jpg;
+                   frame handles are file names.
+    video (2.17):  archive.mp4 + frames.jsonl (+ event.json) written by
+                   edge-node/event_archive.py; frame handles are clip
+                   indices, decoded sequentially (reopened when going back).
+    """
+
+    def __init__(self, event_dir):
+        self.dir = event_dir
+        self.video = os.path.exists(os.path.join(event_dir, "archive.mp4"))
+        if self.video:
+            with open(os.path.join(event_dir, "frames.jsonl")) as f:
+                lines = [json.loads(l) for l in f if l.strip()]
+            self.pre = [l["k"] for l in lines if l["part"] == "pre"]
+            self.post = [l["k"] for l in lines if l["part"] == "post"]
+            self.pre_metas = [l for l in lines if l["part"] == "pre"]
+        else:
+            names = os.listdir(event_dir)
+            self.pre = sorted(f for f in names if f.startswith("pre_") and f.endswith(".jpg"))
+            self.post = sorted(f for f in names if f.startswith("post_") and f.endswith(".jpg"))
+            self.pre_metas = None
+        self._cap, self._next, self._last = None, 0, (None, None)
+
+    def load(self, h):
+        """(BGR, gray) for a frame handle, or (None, None)."""
+        if not self.video:
+            return load_image_gray(os.path.join(self.dir, h))
+        if self._last[0] == h:
+            img = self._last[1]
+        else:
+            if self._cap is None or h < self._next:
+                if self._cap is not None:
+                    self._cap.release()
+                self._cap = cv2.VideoCapture(os.path.join(self.dir, "archive.mp4"))
+                self._next = 0
+            img = None
+            while self._next <= h:
+                ok, img = self._cap.read()
+                self._next += 1
+                if not ok:
+                    img = None
+                    break
+            self._last = (h, img)
+        if img is None:
+            return None, None
+        return img, cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    def last_pre_risk(self):
+        if self.pre_metas is not None:
+            return self.pre_metas[-1].get("risk") if self.pre_metas else None
+        metas = sorted(f for f in os.listdir(self.dir) if f.endswith("_meta.json"))
+        if not metas:
+            return None
+        with open(os.path.join(self.dir, metas[-1])) as mf:
+            return json.load(mf).get("risk")
+
+
 def compute_psnr(a, b):
     try:
         a = cv2.resize(a, (b.shape[1], b.shape[0])) if a.shape != b.shape else a
@@ -128,17 +188,17 @@ def evaluate_event(event_dir, model=None):
     """
     Evaluate a single event archive directory.
 
-    Directory layout (written by edge node):
-        pre_00000.jpg / pre_00000_meta.json  — original frames BEFORE event
-        post_XXXXX.jpg                        — compressed frames AFTER event
+    Directory layout (written by edge node), see EventFrames:
+        legacy: pre_00000.jpg / pre_00000_meta.json, post_XXXXX.jpg
+        video:  archive.mp4 + frames.jsonl + event.json (task 2.17)
 
     Returns a dict with all metrics, or None on failure.
     """
     event_id = os.path.basename(event_dir)
     print(f"\n─── Evaluating event: {event_id} ───")
 
-    pre_frames  = sorted(f for f in os.listdir(event_dir) if f.startswith("pre_") and f.endswith(".jpg"))
-    post_frames = sorted(f for f in os.listdir(event_dir) if f.startswith("post_") and f.endswith(".jpg"))
+    ef = EventFrames(event_dir)
+    pre_frames, post_frames = ef.pre, ef.post
 
     if not pre_frames and not post_frames:
         print("  [skip] No frames found.")
@@ -151,11 +211,10 @@ def evaluate_event(event_dir, model=None):
     # For a proper comparison we need a reference; use the first pre frame as ref.
     pre_psnrs = []
     if len(pre_frames) >= 2:
-        ref_path = os.path.join(event_dir, pre_frames[0])
-        ref, ref_gray = load_image_gray(ref_path)
+        ref, ref_gray = ef.load(pre_frames[0])
         if ref is not None:
             for pf in pre_frames[1:]:
-                img, img_gray = load_image_gray(os.path.join(event_dir, pf))
+                img, img_gray = ef.load(pf)
                 if img is not None:
                     pre_psnrs.append(compute_psnr(ref, img))
 
@@ -171,13 +230,11 @@ def evaluate_event(event_dir, model=None):
     ref_for_post = None
 
     if pre_frames:
-        ref_for_post, ref_gray_post = load_image_gray(
-            os.path.join(event_dir, pre_frames[-1])
-        )
+        ref_for_post, ref_gray_post = ef.load(pre_frames[-1])
 
     if ref_for_post is not None:
         for pf in post_frames:
-            img, img_gray = load_image_gray(os.path.join(event_dir, pf))
+            img, img_gray = ef.load(pf)
             if img is None:
                 continue
             p = compute_psnr(ref_for_post, img)
@@ -217,8 +274,12 @@ def evaluate_event(event_dir, model=None):
 
         post_det_counts = []
         for pf in post_frames[:10]:   # evaluate up to 10 post frames
-            ppath = os.path.join(event_dir, pf)
-            post_det_counts.append(yolo_detect_count(ppath, model))
+            if ef.video:              # ultralytics takes arrays as well as paths
+                img, _ = ef.load(pf)
+                if img is not None:
+                    post_det_counts.append(yolo_detect_count(img, model))
+            else:
+                post_det_counts.append(yolo_detect_count(os.path.join(event_dir, pf), model))
 
         if post_det_counts and ref_det_count > 0:
             mean_post_det = float(np.mean(post_det_counts))
@@ -258,14 +319,10 @@ def evaluate_event(event_dir, model=None):
 
     # ── Load risk score from first meta file ──────────────────────────────────
     peak_risk = None
-    meta_files = sorted(f for f in os.listdir(event_dir) if f.endswith("_meta.json"))
-    if meta_files:
-        try:
-            with open(os.path.join(event_dir, meta_files[-1])) as mf:
-                m = json.load(mf)
-                peak_risk = m.get("risk")
-        except Exception:
-            pass
+    try:
+        peak_risk = ef.last_pre_risk()
+    except Exception:
+        pass
 
     # ── 5. Integrity check (U6: tamper-evident only, cf. Ma 2016 / Kanwal 2020)
     integrity_ok, integrity_detail = "", ""
