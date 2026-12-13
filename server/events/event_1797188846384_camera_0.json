@@ -1,0 +1,22 @@
+{
+  "ts": "2026-12-13T19:07:26.397Z",
+  "cameraId": "camera_0",
+  "eventId": "event_1797188846384_camera_0",
+  "archiveId": "event_1797188846384_camera_0",
+  "risk": 0.737,
+  "state": "critical",
+  "frameId": 90,
+  "numRois": 1,
+  "hour": 1,
+  "rois": [
+    {
+      "bbox": [
+        98,
+        13,
+        579,
+        477
+      ],
+      "priority": "high"
+    }
+  ]
+}

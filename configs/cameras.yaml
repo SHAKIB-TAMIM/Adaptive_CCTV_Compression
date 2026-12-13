@@ -1,7 +1,12 @@
+# width/height/fourcc are optional capture requests for USB/V4L2 cameras.
+# IP Webcam streams ignore them; set resolution in the phone app instead.
 cameras:
 - id: camera_0
   name: Laptop Webcam
   source: '0'
+  width: 1280
+  height: 720
+  fourcc: MJPG
   udp_port: 1234
   fps: 15
   enabled: true

@@ -1,0 +1,30 @@
+{
+  "event_id": "event_1797191699513_camera_0",
+  "created_utc": "2026-12-13T19:55:10.799440+00:00",
+  "files": 3,
+  "chain": [
+    {
+      "file": "archive.mp4",
+      "sha256": "f9abad54013bacca31373e6b89e9785c682cac6fd0311cec1bd3641242b70e47",
+      "prev": "GENESIS",
+      "link": "efc33c08e51807155f46f73c5ff784c5973f4d8b4bde746660a80712276a477f",
+      "bytes": 5231896
+    },
+    {
+      "file": "event.json",
+      "sha256": "a75457b857cb0d8c18e7a4669527544823a09c9fda981d06e0c01cda963d238c",
+      "prev": "efc33c08e51807155f46f73c5ff784c5973f4d8b4bde746660a80712276a477f",
+      "link": "d6896dce1719c31ea48b5896187dc5d9921c3ca8b249456388b47584d05cadbe",
+      "bytes": 943
+    },
+    {
+      "file": "frames.jsonl",
+      "sha256": "a401d37bd8aae457a7a0d042de7b7ebf73b9a5c50978834a5ed8cb2ac00de856",
+      "prev": "d6896dce1719c31ea48b5896187dc5d9921c3ca8b249456388b47584d05cadbe",
+      "link": "03c190d1d3f837dd896521b5082dfb30251c25fc55ebedac284a5344a7794c89",
+      "bytes": 110381
+    }
+  ],
+  "tip": "03c190d1d3f837dd896521b5082dfb30251c25fc55ebedac284a5344a7794c89",
+  "note": "Tamper-evident log only. Not lossless recovery (cf. Ma 2016) nor legal chain-of-custody (cf. Kanwal 2020)."
+}

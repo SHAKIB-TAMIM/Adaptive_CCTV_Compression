@@ -1,0 +1,58 @@
+{
+ "format": "video-v2",
+ "event_id": "event_1797192026251_camera_0",
+ "camera_id": "camera_0",
+ "onset_frame_id": 955,
+ "onset_t": 1797192024.2432384,
+ "risk": 0.6729,
+ "hour": 2,
+ "risk_model": "original",
+ "archive_id": "event_1797192026251_camera_0",
+ "pre_seconds": 15.0,
+ "post_seconds": 10.0,
+ "max_seconds": 300.0,
+ "onsets": [
+  {
+   "event_id": "event_1797192026251_camera_0",
+   "camera_id": "camera_0",
+   "onset_frame_id": 955,
+   "onset_t": 1797192024.2432384,
+   "risk": 0.6729,
+   "hour": 2,
+   "risk_model": "original"
+  }
+ ],
+ "pre_ref": [
+  {
+   "archive_id": "event_1797192005946_camera_0",
+   "first_frame_id": 917,
+   "last_frame_id": 930
+  }
+ ],
+ "continues": null,
+ "status": "complete",
+ "fps_nominal": 15.0,
+ "size": [
+  1280,
+  720
+ ],
+ "encoder": {
+  "codec": "libx264",
+  "crf": 18,
+  "preset": "veryfast",
+  "gop_s": 2.0
+ },
+ "frames": {
+  "pre": 24,
+  "post": 26
+ },
+ "post_truncated": false,
+ "encode_s": 9.183,
+ "error": null,
+ "signature": "bms-32-v1",
+ "files": [
+  "archive.mp4",
+  "frames.jsonl",
+  "event.json"
+ ]
+}

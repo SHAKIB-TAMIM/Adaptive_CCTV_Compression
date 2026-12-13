@@ -327,6 +327,17 @@ class CameraThread(threading.Thread):
                 print(f"  → Ensure IP Webcam app is running on the phone")
             return
 
+        req_w = int(self.cam_cfg.get("width", 0) or 0)
+        req_h = int(self.cam_cfg.get("height", 0) or 0)
+        req_fourcc = self.cam_cfg.get("fourcc")
+        if req_fourcc:
+            cap.set(cv2.CAP_PROP_FOURCC,
+                    cv2.VideoWriter_fourcc(*str(req_fourcc)[:4].ljust(4)))
+        if req_w > 0:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+        if req_h > 0:
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+
         ret, frame = cap.read()
         if not ret:
             print(f"[{self.camera_id}] ✗ Camera opened but cannot read frames from: {source}")
@@ -338,8 +349,11 @@ class CameraThread(threading.Thread):
         self.encoder.current_codec = control['CODEC']
         self.encoder.current_bitrate = control['BITRATE']
         self.encoder.apply_state(STATE_NORMAL, self.target_fps, src_size=(w, h))
+        if req_w or req_h or req_fourcc:
+            print(f"[{self.camera_id}] capture request {req_w or 'auto'}x{req_h or 'auto'} "
+                  f"{req_fourcc or ''} -> actual {w}x{h}")
         print(f"[{self.camera_id}] Started: {source} -> UDP port {self.encoder.udp_port} "
-              f"| risk model: {self.risk_model.describe()}")
+              f"| capture {w}x{h} | risk model: {self.risk_model.describe()}")
 
         # Start audio monitor (if available and not disabled)
         if _HAVE_AUDIO and not getattr(self, '_no_audio', False):
