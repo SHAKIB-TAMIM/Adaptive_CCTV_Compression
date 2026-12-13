@@ -1,0 +1,58 @@
+{
+  "ts": "2026-12-13T18:19:12.748Z",
+  "cameraId": "camera_0",
+  "eventId": "event_1797185952548_camera_0",
+  "archiveId": "event_1797185952548_camera_0",
+  "risk": 0.8298,
+  "state": "critical",
+  "frameId": 2070,
+  "numRois": 5,
+  "hour": -1,
+  "rois": [
+    {
+      "bbox": [
+        248,
+        285,
+        302,
+        344
+      ],
+      "priority": "low"
+    },
+    {
+      "bbox": [
+        174,
+        418,
+        229,
+        465
+      ],
+      "priority": "low"
+    },
+    {
+      "bbox": [
+        228,
+        386,
+        467,
+        479
+      ],
+      "priority": "low"
+    },
+    {
+      "bbox": [
+        36,
+        0,
+        349,
+        77
+      ],
+      "priority": "low"
+    },
+    {
+      "bbox": [
+        524,
+        310,
+        639,
+        479
+      ],
+      "priority": "high"
+    }
+  ]
+}

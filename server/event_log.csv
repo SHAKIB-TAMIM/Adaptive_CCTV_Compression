@@ -1,2 +1,13 @@
 timestamp,event_id,risk,state,frame_id,num_rois,hour
 2026-12-13T13:57:51.774Z,camera_0,event_1797170271677_camera_0,0.7419,critical,3,2,19
+2026-12-13T18:12:28.057Z,camera_0,event_1797185548002_camera_0,0.7202,critical,3,1,-1
+2026-12-13T18:19:12.748Z,camera_0,event_1797185952548_camera_0,0.8298,critical,2070,5,-1
+2026-12-13T18:20:32.555Z,camera_0,event_1797186032532_camera_0,1,critical,50,7,-1
+2026-12-13T18:31:23.063Z,camera_0,event_1797186682945_camera_0,0.6757,critical,3,1,-1
+2026-12-13T18:32:17.220Z,camera_0,event_1797186737211_camera_0,0.6854,critical,180,2,-1
+2026-12-13T18:32:29.727Z,camera_0,event_1797186749713_camera_0,0.715,critical,240,2,-1
+2026-12-13T18:32:54.579Z,camera_0,event_1797186774572_camera_0,0.7595,critical,380,2,-1
+2026-12-13T18:33:52.175Z,camera_0,event_1797186832164_camera_0,0.6987,critical,610,1,-1
+2026-12-13T18:36:09.178Z,camera_0,event_1797186969164_camera_0,0.6654,critical,1270,2,-1
+2026-12-13T18:36:27.592Z,camera_0,event_1797186987581_camera_0,0.8372,critical,1350,3,-1
+2026-12-13T18:39:20.299Z,camera_0,event_1797187160283_camera_0,0.7306,critical,2130,2,-1
