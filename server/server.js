@@ -261,6 +261,9 @@ let latestCodecState = { gop_size: 120, res_w: 640, res_h: 480 };
 // Track latest risk per camera (updated from edge node frame messages)
 const cameraRisks = {};  // { camera_id: latest_risk }
 
+// Per-camera Socket.IO preview bytes for the current bandwidth interval
+const cameraSioBytes = {};  // { camera_id: bytes }
+
 const BANDWIDTH_MONITOR_INTERVAL_MS = 3000;
 const BANDWIDTH_THRESHOLD_KBPS = 128;
 let metricsLog = [];
@@ -295,9 +298,10 @@ function computeRawBitrate(cameraId) {
   // Compute raw uncompressed bitrate from camera resolution + FPS
   // Raw = width × height × 3 bytes/pixel × FPS × 8 bits/byte / 1000 (kbps)
   const cam = cameras.find(c => c.id === cameraId);
-  // Use per-camera resolution if tracked, else global, else default
-  let resW = (cam && cam.res_w) ? cam.res_w : latestCodecState.res_w;
-  let resH = (cam && cam.res_h) ? cam.res_h : latestCodecState.res_h;
+  // Use the true capture resolution (orig_w/orig_h) — res_w/res_h is the
+  // adaptive stored-stream resolution and must not change the raw input rate.
+  let resW = (cam && cam.orig_w) ? cam.orig_w : (cam && cam.res_w) ? cam.res_w : latestCodecState.res_w;
+  let resH = (cam && cam.orig_h) ? cam.orig_h : (cam && cam.res_h) ? cam.res_h : latestCodecState.res_h;
   if (!resW || !resH || resW <= 10 || resH <= 10) {
     resW = 640;
     resH = 480;
@@ -305,6 +309,48 @@ function computeRawBitrate(cameraId) {
   const fps = (cam && cam.fps) ? cam.fps : 15;
   const rawKbps = (resW * resH * 3 * fps * 8) / 1000;
   return rawKbps;
+}
+
+// Event-archive bytes written per camera in the last 24 h (GB/day).
+// Archives are written by the edge node into server/events; scanning is
+// cached because the bandwidth monitor runs every 3 s.
+const ARCHIVE_SCAN_INTERVAL_MS = 60000;
+let archiveScan = { at: 0, byCam: {} };
+
+function getArchiveGBPerDayByCamera() {
+  const now = Date.now();
+  if (now - archiveScan.at < ARCHIVE_SCAN_INTERVAL_MS) return archiveScan.byCam;
+  const cutoff = now - 24 * 3600 * 1000;
+  const byCam = {};
+  try {
+    for (const name of fs.readdirSync(EVENTS_DIR)) {
+      const dir = path.join(EVENTS_DIR, name);
+      let stat;
+      try { stat = fs.statSync(dir); } catch (e) { continue; }
+      if (!stat.isDirectory()) continue;
+      let camId = null;
+      try {
+        const ev = JSON.parse(fs.readFileSync(path.join(dir, 'event.json'), 'utf8'));
+        camId = ev.camera_id || null;
+      } catch (e) { /* not a video archive directory */ }
+      if (!camId) {
+        const m = name.match(/(camera_[A-Za-z0-9_-]+)$/);
+        camId = m ? m[1] : 'unknown';
+      }
+      let bytes = 0;
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          try {
+            const st = fs.statSync(path.join(dir, f));
+            if (st.isFile() && st.mtimeMs >= cutoff) bytes += st.size;
+          } catch (e) { /* file vanished */ }
+        }
+      } catch (e) { continue; }
+      byCam[camId] = (byCam[camId] || 0) + bytes;
+    }
+  } catch (e) { /* events dir may not exist yet */ }
+  archiveScan = { at: now, byCam };
+  return byCam;
 }
 
 function addMetricSnapshot(sioKbps, udpKbps, clients, cameraId = "camera_0") {
@@ -317,14 +363,19 @@ function addMetricSnapshot(sioKbps, udpKbps, clients, cameraId = "camera_0") {
   const psnrVal = quality.psnr !== undefined ? quality.psnr : null;
   const ssimVal = quality.ssim !== undefined ? quality.ssim : null;
 
-  // Bandwidth savings: raw uncompressed vs compressed UDP stream
-  const bandwidthSavedPct = rawKbps > 0 ? Math.max(0, ((rawKbps - udpKbps) / rawKbps) * 100) : 0;
+  // Net bandwidth saved: incoming preview vs compressed H.265 stream
+  // (the definition used by the thesis dashboard, (sio - udp) / sio).
+  const bandwidthSavedPct = sioKbps > 0 ? Math.max(0, ((sioKbps - udpKbps) / sioKbps) * 100) : 0;
 
-  // Storage efficiency: how much storage we save per day
-  // raw_kbps is in kbps, convert to GB/day: kbps * 1000 / 8 * 86400 / 1e9
-  const storageRawGB = rawKbps > 0 ? (rawKbps * 1000 / 8 * 86400) / 1e9 : 0;   // GB/day if stored raw
-  const storageCompGB = udpKbps > 0 ? (udpKbps * 1000 / 8 * 86400) / 1e9 : 0; // GB/day compressed
-  const storageSavedGB = storageRawGB - storageCompGB;
+  // Storage per day: measured compressed stream plus event archives written
+  // in the last 24 h. kbps × 1000 / 8 × 86400 / 1e9 = GB/day.
+  const storageStreamGB = udpKbps > 0 ? (udpKbps * 1000 / 8 * 86400) / 1e9 : 0;
+  const archiveByCam = getArchiveGBPerDayByCamera();
+  const archiveBytes = cameraId === 'aggregate'
+    ? Object.values(archiveByCam).reduce((a, b) => a + b, 0)
+    : (archiveByCam[cameraId] || 0);
+  const storageArchiveGB = archiveBytes / 1e9;
+  const storageTotalGB = storageStreamGB + storageArchiveGB;
 
   const snapshot = {
     timestamp: new Date().toISOString(),
@@ -335,9 +386,9 @@ function addMetricSnapshot(sioKbps, udpKbps, clients, cameraId = "camera_0") {
     udp_kbps: Number(udpKbps).toFixed(2),
     raw_kbps: Number(rawKbps).toFixed(2),
     bandwidth_saved_pct: Number(bandwidthSavedPct).toFixed(1),
-    storage_raw_gb_day: Number(storageRawGB).toFixed(2),
-    storage_comp_gb_day: Number(storageCompGB).toFixed(3),
-    storage_saved_gb_day: Number(storageSavedGB).toFixed(2),
+    storage_stream_gb_day: Number(storageStreamGB).toFixed(3),
+    storage_archive_gb_day: Number(storageArchiveGB).toFixed(6),
+    storage_total_gb_day: Number(storageTotalGB).toFixed(3),
     bitrate: userControl.bitrate,
     psnr: psnrVal,
     ssim: ssimVal,
@@ -375,6 +426,7 @@ streamNS.on('connection', (socket) => {
       // 🔹 Bandwidth accounting
       const sizeBytes = Buffer.byteLength(JSON.stringify(msg), 'utf8');
       socketIoBytes += sizeBytes;
+      cameraSioBytes[cameraId] = (cameraSioBytes[cameraId] || 0) + sizeBytes;
 
       // 🔹 Auto-register unknown cameras
       let cam = cameras.find(c => c.id === cameraId);
@@ -396,6 +448,8 @@ streamNS.on('connection', (socket) => {
       if (msg.res_h !== undefined) latestCodecState.res_h = msg.res_h;
       // Store per-camera resolution
       if (cam) {
+        if (msg.orig_w !== undefined) cam.orig_w = msg.orig_w;
+        if (msg.orig_h !== undefined) cam.orig_h = msg.orig_h;
         if (msg.res_w !== undefined) cam.res_w = msg.res_w;
         if (msg.res_h !== undefined) cam.res_h = msg.res_h;
         if (msg.gop_size !== undefined) cam.gop_size = msg.gop_size;
@@ -469,22 +523,36 @@ setInterval(() => {
 
   // Aggregate UDP across all cameras for legacy display
   let totalUdpKbps = 0;
+  const udpByCam = {};
   const ports = udpMonitor.getAllPorts();
   for (const port of ports) {
     const camId = udpMonitor.portToCam[port] || "unknown";
     const camUdpBytes = udpMonitor.getBytes(port);
     const camUdpKbps = (camUdpBytes * 8) / interval_s / 1000;
     totalUdpKbps += camUdpKbps;
+    if (camId !== "unknown") udpByCam[camId] = (udpByCam[camId] || 0) + camUdpKbps;
     if (camUdpKbps > 0) {
       console.log(`[BW] ${camId} port=${port}: ${camUdpBytes} bytes → ${camUdpKbps.toFixed(1)} kbps`);
     }
-    addMetricSnapshot(0, camUdpKbps, totalClients, camId);
     udpMonitor.resetBytes(port);
   }
 
+  // One snapshot per camera that actually carried traffic this interval.
+  // Offline cameras must not publish phantom 0-kbps / 100%-saved metrics.
+  const camIds = new Set([...Object.keys(cameraSioBytes), ...Object.keys(udpByCam)]);
+  for (const camId of camIds) {
+    const camSioKbps = ((cameraSioBytes[camId] || 0) * 8) / interval_s / 1000;
+    const camUdpKbps = udpByCam[camId] || 0;
+    if (camSioKbps <= 0 && camUdpKbps <= 0) continue;
+    addMetricSnapshot(camSioKbps, camUdpKbps, totalClients, camId);
+  }
+  for (const camId of Object.keys(cameraSioBytes)) delete cameraSioBytes[camId];
+
   const totalKbps = sioKbps + totalUdpKbps;
   console.log(`SIO: ${sioKbps.toFixed(1)} kbps | UDP(total): ${totalUdpKbps.toFixed(1)} kbps | total: ${totalKbps.toFixed(1)} kbps | clients: ${totalClients}`);
-  addMetricSnapshot(sioKbps, totalUdpKbps, totalClients);
+  // Aggregate row for /metrics and the bandwidth adaptation logic; it is not
+  // a camera, so the dashboard's per-camera filter ignores it.
+  addMetricSnapshot(sioKbps, totalUdpKbps, totalClients, "aggregate");
 
   // Only apply auto-bandwidth adaptation if user hasn't sent a control recently AND auto-adapt is off
   const timeSinceUserControl = Date.now() - lastUserControlTime;

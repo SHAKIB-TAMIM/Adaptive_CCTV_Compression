@@ -18,7 +18,6 @@ import {
 import HeatmapOverlay from "./components/HeatmapOverlay";
 
 const VIEW_NS = "http://localhost:5000/view";
-const METRICS_URL = "http://localhost:5000/metrics";
 const EVENTS_URL = "http://localhost:5000/events";
 const CAMERAS_URL = "http://localhost:5000/cameras";
 
@@ -44,11 +43,10 @@ export default function Home() {
   // Bandwidth metrics
   const [sioKbps, setSioKbps] = useState(0);
   const [udpKbps, setUdpKbps] = useState(0);
-  const [rawKbps, setRawKbps] = useState(0);
   const [bandwidthSaved, setBandwidthSaved] = useState(0);
-  const [storageRawGB, setStorageRawGB] = useState(0);
-  const [storageCompGB, setStorageCompGB] = useState(0);
-  const [storageSavedGB, setStorageSavedGB] = useState(0);
+  const [storageStreamGB, setStorageStreamGB] = useState(0);
+  const [storageArchiveGB, setStorageArchiveGB] = useState(0);
+  const [storageTotalGB, setStorageTotalGB] = useState(0);
   const [metricsHistory, setMetricsHistory] = useState([]);
   const [activityHistory, setActivityHistory] = useState([]);
 
@@ -184,16 +182,15 @@ export default function Home() {
 
     // Real-time metrics receiver
     socket.on("metrics", (m) => {
+      if (m.camera_id && m.camera_id !== selectedCameraRef.current) return; // per-camera snapshots only
       const sio = parseFloat(m.sio_kbps) || 0;
       const udp = parseFloat(m.udp_kbps) || 0;
-      const raw = parseFloat(m.raw_kbps) || 0;
       setSioKbps(sio);
       setUdpKbps(udp);
-      setRawKbps(raw);
       setBandwidthSaved(parseFloat(m.bandwidth_saved_pct) || 0);
-      setStorageRawGB(parseFloat(m.storage_raw_gb_day) || 0);
-      setStorageCompGB(parseFloat(m.storage_comp_gb_day) || 0);
-      setStorageSavedGB(parseFloat(m.storage_saved_gb_day) || 0);
+      setStorageStreamGB(parseFloat(m.storage_stream_gb_day) || 0);
+      setStorageArchiveGB(parseFloat(m.storage_archive_gb_day) || 0);
+      setStorageTotalGB(parseFloat(m.storage_total_gb_day) || 0);
 
       // Add to metrics history array
       setMetricsHistory((prev) => {
@@ -201,7 +198,6 @@ export default function Home() {
           time: new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
           sio: parseFloat(sio.toFixed(1)),
           udp: parseFloat(udp.toFixed(1)),
-          raw: parseFloat((raw / 1000).toFixed(1)),  // Convert kbps to Mbps for display
           psnr: parseFloat(m.psnr) || 0,
         };
         const next = [...prev, entry];
@@ -250,27 +246,11 @@ export default function Home() {
       }
     });
 
-    // Fallback/Initial fetching of events & historical metrics
+    // Fallback/Initial fetching of events
     fetch(EVENTS_URL)
       .then((res) => res.json())
       .then((data) => {
         if (Array.isArray(data)) setEventLog(data.reverse());
-      })
-      .catch(() => {});  // silent — server may not be up yet
-
-    fetch(METRICS_URL)
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data)) {
-          const formatted = data.slice(-25).map((m) => ({
-            time: new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-            sio: parseFloat(parseFloat(m.sio_kbps || 0).toFixed(1)),
-            udp: parseFloat(parseFloat(m.udp_kbps || 0).toFixed(1)),
-            raw: parseFloat(parseFloat(m.raw_kbps || 0).toFixed(1)) / 1000,
-            psnr: parseFloat(m.psnr) || 0,
-          }));
-          setMetricsHistory(formatted);
-        }
       })
       .catch(() => {});  // silent — server may not be up yet
 
@@ -289,9 +269,22 @@ export default function Home() {
     };
   }, []);
 
-  // Keep ref in sync with state
+  // Keep ref in sync and load this camera's own history (never other cameras')
   useEffect(() => {
     selectedCameraRef.current = selectedCamera;
+    fetch(`http://localhost:5000/cameras/${selectedCamera}/metrics`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (!Array.isArray(data)) return;
+        const formatted = data.slice(-25).map((m) => ({
+          time: new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          sio: parseFloat(parseFloat(m.sio_kbps || 0).toFixed(1)),
+          udp: parseFloat(parseFloat(m.udp_kbps || 0).toFixed(1)),
+          psnr: parseFloat(m.psnr) || 0,
+        }));
+        setMetricsHistory(formatted);
+      })
+      .catch(() => {});  // silent — server may not be up yet
   }, [selectedCamera]);
 
   // Refresh camera list periodically
@@ -578,26 +571,26 @@ export default function Home() {
             {/* Micro Stats Bar */}
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 bg-slate-950/60 border border-slate-900/80 rounded-xl p-2.5 text-center">
               <div className="flex flex-col items-center">
-                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Raw (Input)</p>
-                <p className="text-base font-bold font-mono text-red-400">{rawKbps >= 1000 ? (rawKbps / 1000).toFixed(1) + " Mbps" : rawKbps.toFixed(0) + " kbps"}</p>
-                <p className="text-[8px] text-slate-600">RGB pixels captured</p>
+                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Incoming Preview</p>
+                <p className="text-base font-bold font-mono text-slate-200">{sioKbps >= 1000 ? (sioKbps / 1000).toFixed(1) + " Mbps" : sioKbps.toFixed(0) + " kbps"}</p>
+                <p className="text-[8px] text-slate-600">Socket.IO preview</p>
               </div>
               <div className="flex flex-col items-center">
-                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">H.265 (Output)</p>
+                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Compressed H.265</p>
                 <p className="text-base font-bold font-mono text-cyan-400">{udpKbps >= 1000 ? (udpKbps / 1000).toFixed(1) + " Mbps" : udpKbps.toFixed(0) + " kbps"}</p>
-                <p className="text-[8px] text-slate-600">compressed stream</p>
+                <p className="text-[8px] text-slate-600">UDP stream</p>
               </div>
               <div className="flex flex-col items-center">
-                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Saved</p>
+                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Net Saved</p>
                 <p className={`text-base font-bold font-mono ${
                   bandwidthSaved > 80 ? "text-emerald-400" : bandwidthSaved > 50 ? "text-amber-400" : "text-red-400"
                 }`}>{bandwidthSaved.toFixed(1)}%</p>
-                <p className="text-[8px] text-slate-600">bandwidth</p>
+                <p className="text-[8px] text-slate-600">preview vs stream</p>
               </div>
               <div className="flex flex-col items-center">
                 <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Storage</p>
-                <p className="text-base font-bold font-mono text-emerald-400">{storageSavedGB > 1000 ? (storageSavedGB / 1000).toFixed(1) + " TB" : storageSavedGB.toFixed(0) + " GB"}<span className="text-[9px] text-slate-500 font-normal">/d</span></p>
-                <p className="text-[8px] text-slate-600">saved/cam</p>
+                <p className="text-base font-bold font-mono text-emerald-400" title={`stream ${storageStreamGB.toFixed(2)} GB/d + events ${storageArchiveGB < 0.01 ? (storageArchiveGB * 1000).toFixed(1) + " MB/d" : storageArchiveGB.toFixed(3) + " GB/d"}`}>{storageTotalGB >= 1000 ? (storageTotalGB / 1000).toFixed(1) + " TB" : storageTotalGB.toFixed(storageTotalGB < 10 ? 2 : 0) + " GB"}<span className="text-[9px] text-slate-500 font-normal">/d</span></p>
+                <p className="text-[8px] text-slate-600">stream + events/cam</p>
               </div>
               <div className="flex flex-col items-center">
                 <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Risk</p>
@@ -619,7 +612,7 @@ export default function Home() {
                 <p className="text-[8px] text-slate-600">adaptive</p>
               </div>
             </div>
-            <p className="text-[8px] text-slate-600 text-center mt-1">Raw RGB = 3 bytes/pixel uncompressed. H.265 = compressed stream sent over network.</p>
+            <p className="text-[8px] text-slate-600 text-center mt-1">Preview = measured Socket.IO traffic; H.265 = measured UDP stream; storage = stream + event archives, per camera.</p>
           </div>
           <div className="bg-slate-950/40 border border-slate-900 backdrop-blur-md rounded-2xl p-4 shadow-xl flex flex-col gap-3">
             <h3 className="text-xs font-semibold tracking-wider text-slate-400 uppercase border-b border-slate-900 pb-2 flex items-center gap-2">
@@ -894,7 +887,7 @@ export default function Home() {
           <div className="bg-slate-950/40 border border-slate-900 backdrop-blur-md rounded-2xl p-4 shadow-2xl flex flex-col gap-2">
             <h3 className="text-xs font-semibold tracking-wider text-slate-400 uppercase flex items-center justify-between">
               <span>Bandwidth</span>
-              <span className="text-[10px] text-cyan-400 font-mono">Raw vs Compressed</span>
+              <span className="text-[10px] text-cyan-400 font-mono">Preview vs Compressed</span>
             </h3>
             
             <div className="h-[160px] w-full min-w-0">
@@ -909,16 +902,11 @@ export default function Home() {
                       <stop offset="5%" stopColor="#c084fc" stopOpacity={0.2}/>
                       <stop offset="95%" stopColor="#c084fc" stopOpacity={0}/>
                     </linearGradient>
-                    <linearGradient id="colorRaw" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#ef4444" stopOpacity={0.1}/>
-                      <stop offset="95%" stopColor="#ef4444" stopOpacity={0}/>
-                    </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" opacity={0.3} />
                   <XAxis dataKey="time" hide />
                   <YAxis stroke="#475569" fontSize={10} />
                   <Tooltip contentStyle={{ backgroundColor: "#0f172a", borderColor: "#334155", color: "#f8fafc" }} />
-                  <Area type="monotone" dataKey="raw" stroke="#ef4444" strokeWidth={1.5} fillOpacity={1} fill="url(#colorRaw)" name="Raw (kbps)" isAnimationActive={false} strokeDasharray="5 5" />
                   <Area type="monotone" dataKey="sio" stroke="#c084fc" strokeWidth={2} fillOpacity={1} fill="url(#colorSio)" name="Preview (kbps)" isAnimationActive={false} />
                   <Area type="monotone" dataKey="udp" stroke="#22d3ee" strokeWidth={2} fillOpacity={1} fill="url(#colorUdp)" name="Compressed (kbps)" isAnimationActive={false} />
                 </AreaChart>
