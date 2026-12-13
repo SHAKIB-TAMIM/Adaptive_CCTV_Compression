@@ -1,2 +1,2 @@
 timestamp,event_id,risk,state,frame_id,num_rois,hour
-2026-10-25T18:32:03.604Z,camera_0,event_1792953123567,0.6533,critical,9,3,-1
+2026-12-13T13:57:51.774Z,camera_0,event_1797170271677_camera_0,0.7419,critical,3,2,19
