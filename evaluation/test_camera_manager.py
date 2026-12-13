@@ -253,22 +253,26 @@ def test_camera_thread_matches_evaluated_node_on_video():
                        if b == "critical" and a != "critical")
             arcs = check_archives(ev, cm.PRE_EVENT_SECONDS, cm.POST_EVENT_SECONDS)
             jpgs = glob.glob(str(ev / "**" / "*.jpg"), recursive=True)
+            n_listed = sum(len(a["onsets"]) for a in arcs)
             print(f"      {name}: {len(st_cm)} frames in {wall:.0f} s, states identical to the "
-                  f"evaluated node: {st_cm == st_ref}, CRITICAL onsets {n_on}, archives "
-                  f"{len(arcs)} (ok {sum(a['ok'] for a in arcs)}), server posts {len(posts)}, "
-                  f"JPEGs {len(jpgs)}")
+                  f"evaluated node: {st_cm == st_ref}, CRITICAL onsets {n_on} (listed in "
+                  f"archives {n_listed}), archives {len(arcs)} (ok {sum(a['ok'] for a in arcs)}), "
+                  f"server posts {len(posts)}, JPEGs {len(jpgs)}")
             assert len(st_cm) == len(st_ref) > 200
             assert st_cm == st_ref
             assert np.max(np.abs(np.array(sc_cm) - np.array(sc_ref))) == 0.0
-            assert n_on >= 1 and len(arcs) == n_on == len(posts)
+            # coalesced archives: every onset listed once, its window verified
+            assert n_on >= 1 and n_listed == n_on == len(posts) and 1 <= len(arcs) <= n_on
             assert all(a["ok"] for a in arcs), arcs
+            assert sorted(p[1]["archive_id"] for p in posts if p[0] == "event") == sorted(
+                a["event"] for a in arcs for _ in a["onsets"])
             assert all(a["risk_model"] == name for a in arcs)
             if name != "original":
                 assert all(a["lines_with_score"] == a["lines"] for a in arcs)
             assert not jpgs
             for a in arcs:
                 e = json.loads((ev / a["event"] / "event.json").read_text())
-                assert e["camera_id"] == "camtest" and a["event"].endswith("_camtest")
+                assert e["camera_id"] == "camtest" and "_camtest" in a["event"]
 
 
 def main():

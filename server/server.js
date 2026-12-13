@@ -1008,7 +1008,11 @@ app.post('/event', (req, res) => {
   try {
     const p = req.body || {};
     const cameraId = p.camera_id || "camera_0";
-    const eventId   = p.event_id  || `evt_${Date.now()}`;
+    // ids become file names: keep them to safe characters (no path separators)
+    const safeId    = v => String(v).replace(/[^A-Za-z0-9_.-]/g, '_');
+    const eventId   = safeId(p.event_id || `evt_${Date.now()}`);
+    // coalesced evidence (event_archive video-v2): the archive holding this onset
+    const archiveId = p.archive_id ? safeId(p.archive_id) : null;
     const risk      = Number(p.risk      || 0);
     const state     = p.state     || 'unknown';
     const frameId   = p.frame_id  || '';
@@ -1024,10 +1028,10 @@ app.post('/event', (req, res) => {
 
     // Save full event JSON (with ROIs) to events/<event_id>.json
     const evPath = path.join(EVENTS_DIR, `${eventId}.json`);
-    fs.writeFileSync(evPath, JSON.stringify({ ts, cameraId, eventId, risk, state, frameId, numRois, hour, rois }, null, 2));
+    fs.writeFileSync(evPath, JSON.stringify({ ts, cameraId, eventId, archiveId, risk, state, frameId, numRois, hour, rois }, null, 2));
 
     // Push to in-memory ring
-    const entry = { ts, cameraId, eventId, risk, state, frameId, numRois, hour };
+    const entry = { ts, cameraId, eventId, archiveId, risk, state, frameId, numRois, hour };
     eventLog.push(entry);
     if (eventLog.length > 200) eventLog.shift();
 

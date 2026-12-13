@@ -10,6 +10,23 @@ thesis_clips,day_person,data/thesis_clips/day_person.mp4,local,h264,2160,3840,60
 thesis_clips,night,data/thesis_clips/night.mp4,local,h264,2160,3840,30.0,607,20.23,25328644,24617a3f5ac69700571461719593ad26b862b12a51b2a913b6da210d25801a13
 thesis_clips,crowd,data/thesis_clips/crowd.mp4,local,h264,1920,1080,23.976,460,19.19,8284362,e32f2150b98488e7f1063f1fe15917e334caf510060c3ce96f131a0c89dce87b
 thesis_clips,motion_only,data/thesis_clips/motion_only.mp4,local,h264,1280,720,30.0,235,7.85,2705913,f8771ea1a79fb5a88c1876359ab62b7ceedc0a4ad2d48a7999fdce6d881ec885
+cdnet2014,baseline/PETS2006 DEV,experiments/new_scenes_20261211/run/segments/pets2006__dev.mp4,local,h264,720,576,30.0,450,15.0,90926077,3a9374bd9a38ccda1b72c5cc8d094e8d0bb27b664770916104f641ac61c2ed52
+cdnet2014,baseline/PETS2006 TEST,experiments/new_scenes_20261211/run/segments/pets2006__test.mp4,local,h264,720,576,30.0,600,20.0,119551090,678fe3a5b5420caf6f07cb4b779576796ee4c130e2581a4e4ff73ad10f1ff593
+cdnet2014,nightVideos/winterStreet DEV,experiments/new_scenes_20261211/run/segments/winterStreet__dev.mp4,local,h264,624,420,30.0,450,15.0,34694041,e808e62b8ec5631a648619b14c2129609548e737e2c16dc2bfe88288dfeba349
+cdnet2014,nightVideos/winterStreet TEST,experiments/new_scenes_20261211/run/segments/winterStreet__test.mp4,local,h264,624,420,30.0,900,30.0,69311763,42bb21a212663211dd9dff23ea6180072c946f9e4900903822e494f85fe2d7cc
+meva,G328 2018-03-07 11:00 (school) DEV,experiments/new_scenes_20261211/run/segments/meva_G328__dev.mp4,local,h264,1290,720,30.0,450,15.0,32996739,707a27c4f1649a0aadcea460c11cbd213d4cec92949b1a33dafe097036b68836
+meva,G328 2018-03-07 11:00 (school) TEST,experiments/new_scenes_20261211/run/segments/meva_G328__test.mp4,local,h264,1290,720,30.0,900,30.0,69503288,2349caaf65ad047bd08ea1d97d5e56ee55ed8115d5cd8f72132c44b27bce7518
+meva,G339 2018-03-07 11:00 (school) DEV,experiments/new_scenes_20261211/run/segments/meva_G339__dev.mp4,local,h264,1280,720,30.0,450,15.0,21843885,6ac1a04df979cd3371515233c03ef9c8359db3a6d669de78aca8921e90525544
+meva,G339 2018-03-07 11:00 (school) TEST,experiments/new_scenes_20261211/run/segments/meva_G339__test.mp4,local,h264,1280,720,30.0,900,30.0,60760305,68b5d099640fe4f0182589e549eaa72d07723ef3ab006bfe4aca1770322024e2
+meva,G424 2018-03-07 11:00 (school) DEV,experiments/new_scenes_20261211/run/segments/meva_G424__dev.mp4,local,h264,1280,720,30.0,450,15.0,31385795,8c9b287ba1abecd8d5c384f96b0390a2842fa350c2bbd6b708a5fcaf641fcb91
+meva,G424 2018-03-07 11:00 (school) TEST,experiments/new_scenes_20261211/run/segments/meva_G424__test.mp4,local,h264,1280,720,30.0,900,30.0,49061890,9e0e975a774e5b2536430aef5f7fc6ed5ac918c3ee47894cae1951397eea038e
+meva,G436 2018-03-07 11:00 (school) DEV,experiments/new_scenes_20261211/run/segments/meva_G436__dev.mp4,local,h264,1280,720,30.0,450,15.0,36485921,aefa4e07662c8ccc099339dab4aeab1a3db82a39cdfd5f5c2f2c47d4ac357af5
+meva,G436 2018-03-07 11:00 (school) TEST,experiments/new_scenes_20261211/run/segments/meva_G436__test.mp4,local,h264,1280,720,30.0,900,30.0,135931345,3492e276b9f75ae68d98f59a8462240e97f695d822b45aaf80841aba7be891b9
+adoc,part1,experiments/adoc_24h_20261211/data/part1.avi,local,mpeg4,2048,1536,3.0,64797,21599.0,541647956,ac8c4605018af8d3db0130fc94da064fa269c5af688855a86c4281c66602a997
+adoc,part2,experiments/adoc_24h_20261211/data/part2.avi,local,mpeg4,2048,1536,3.0,64785,21599.0,541520334,5a37dae22d5ef0161e54d35ad76a1943bb694b842045d6feb3eb5549a4157442
+adoc,part3,experiments/adoc_24h_20261211/data/part3.avi,local,mpeg4,2048,1536,3.0,64783,21599.0,572695126,041845999a03c21fee6c8ab723d8b67405bb7a63798bf7c6a61770716a6d3f84
+adoc,part4,experiments/adoc_24h_20261211/data/part4.avi,local,mpeg4,2048,1536,3.0,64762,21589.33,699846628,5a7be0ec7b04598ecb6a8f2a3a1e03c5183af0b1956a6fc8aba8534f705dd205
 meva,G423 2018-03-07 (44 items),experiments/phase2_meva_longrun_20261117/G423/clip_list.json,streamed (not kept),,,,,,,4063857780,cd3232b925304a9bd0a253df190549e13ba6f0162966cf51032846ce19c3d921
 meva,G299 2018-03-07 (44 items),experiments/phase2_meva_longrun_20261117/G299/clip_list.json,streamed (not kept),,,,,,,7160739468,345b1c9562cb9259a4823b325190bcec01006e5a036762e1719e96f412374b2d
 ucf_crime_test,calibration manifest (200 items),experiments/risk_calibration_20261206/features/ucf_manifest.json,streamed (not kept),,,,,,,,05c58766ea20198245a162f393efa3b2a62a5a92b933fa94368a02074924f56b
+meva,new-scene sources G328 / G339 / G424 / G436 (4 items),experiments/new_scenes_20261211/meva_clips.json,streamed (not kept),,,,,,,782865992,ffa650f5b269cacbcfb47649635e547009826c08a4f74ca487b49ef461294960

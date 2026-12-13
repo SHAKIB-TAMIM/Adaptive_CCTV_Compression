@@ -55,17 +55,49 @@ Note for verification: OpenCV's bundled decoder returned no frames for AV1 on th
 | C53 | Worst case (motion_only) | `python3 experiments/worstcase_motion_only_20261207/run_worstcase.py` |
 | MEVA storage (2.14, G2) | Multi-hour storage, W3 arms, archives | `python3 evaluation/w3_meva_longrun.py --camera G423 --out <dir> [--risk-model <settings>]`, then `python3 evaluation/w3_meva_summary.py --run <dir>` |
 | Risk calibration (3.5) | CRITICAL rule on UCF-Crime | `python3 evaluation/risk_features.py ucf --out <dir> --work <empty dir>`, then `python3 evaluation/risk_calibration.py --ucf <dir> --out <dir> [--final]` |
-| Baselines (3.6 / 3.7) | B / C vs S3 | `bash experiments/baselines_20261207/run_baselines.sh` |
+| C54–C56 | Ablations from existing evidence (risk states, temporal adaptation, QP-offset grid) | `experiments/ablations_existing_20261207/SUMMARY.md` (derived from the C29, C27, G1 DEV evidence) |
+| C57 | Break-even onset rate; paper figures | `python3 evaluation/make_paper_figures.py --out paper/figures` |
+| C58 | MEVA G423 final multi-hour run | `python3 evaluation/w3_meva_longrun.py --camera G423 --out experiments/phase2_meva_longrun_20261117` |
+| C59–C60 | Baselines B / C vs S3; ROI offsets on / off (vs long GOP) | `bash experiments/baselines_20261207/run_baselines.sh`, then `python3 evaluation/g1_map_ci.py --out experiments/baselines_20261207` and `python3 evaluation/stats_report.py --bd experiments/baselines_20261207/bd_test.csv --out <prefix> --pair 'S3[qh-0.05,qbg0.05]:B-det[q-0.1]'` (same for `bd_test_vs_S1.csv`; pairs in `experiments/stats_20261207/`) |
+| C61–C62 | Real-time node benchmark, 1–4 cameras | `python3 evaluation/node_benchmark.py --out <dir> --clip <clip> --cameras 1,2,3,4 --duration 60 [--unpaced]` (idle machine; configurations in `experiments/ops/bench_after_baselines.sh`) |
+| C63 | ONNX Runtime detector backend vs PyTorch (identical detections) | `python3 edge-node/export_onnx.py` (no downloads; also done on first use of `--detector yolo-onnx`), then `python3 evaluation/test_onnx_detector.py --out <dir>` |
+| C64 | Exact optimiser / compose speed-ups (bit-identical) | `python3 evaluation/test_rate_allocator_equivalence.py` (prints the speed-up) |
+| C65 | Real-time node, v2: node defaults and deployment profile (ONNX Runtime, preview every 3rd frame) | `python3 evaluation/node_benchmark.py --out <dir> --clip <clip> --cameras 1,2,3,4 --duration 60 [--unpaced] [--detector yolo-onnx --preview-every 3]` (idle machine; configurations in `experiments/ops/bench_v2_after_queue.sh`) |
+| C66 | Coalesced event archives: archived time, one archive per onset vs coalesced, on the cached onset sequences | `python3 evaluation/archive_coalescing.py --ucf experiments/risk_calibration_20261206/features --meva experiments/risk_calibration_20261206/features_meva --out experiments/archive_coalescing_20261207` (seconds; add `--settings risk_model_<name>.json` for a calibrated model); MEVA corridor: `python3 evaluation/archive_cost.py --out <dir> --per-onset-from experiments/archive_cost_20261206/results.json` once the long-run rows carry `critical_onset_s` |
+| C67 | Motion-triggered recording baseline vs the shipped rule (UCF-Crime, MEVA, 65 event-recall events) | `python3 evaluation/motion_baseline.py --ucf experiments/risk_calibration_20261206/features --meva experiments/risk_calibration_20261206/features_meva --det-dir experiments/phase2_w2w3_20261116/event_recall --out experiments/motion_baseline_20261207` (calibrated models: `--settings risk_model_<name>.json`; interim settings only with `--videos cal`) |
+| C68 | DCT perceptual-hash baselines and near-threshold edits vs the content tier (forensics_v2 DEV/TEST archives) | `python3 evaluation/forensics_baselines.py --out experiments/forensics_baselines_20261207` (needs `experiments/forensics_v2_20261207` and the G1 segment frames; about 50 min on the 4-thread CPU with the background jobs running) |
+| C69 | Codec matrix: the G1 TEST arms with libx264 | `python3 evaluation/g1_calibration.py --stage test --out experiments/codec_matrix_x264_20261207 --workers 2 --codec libx264 --arms "A0-uniform;S1-longgop;S3[qh-0.05,qbg0.05];S3[qh-0.05,qbg0.15]"`, then `python3 evaluation/stats_report.py --bd experiments/codec_matrix_x264_20261207/bd_test.csv --out experiments/codec_matrix_x264_20261207/stats_vs_A0 --pair "S3[qh-0.05,qbg0.05]:S3[qh-0.05,qbg0.15]"` and the same on `bd_test_vs_S1.csv` → `stats_vs_S1` without the pair (as in `experiments/ops/queue_cpu_jobs.sh`) |
+| C70 | Smart-codec emulation (motion-driven ROI, pre-registered) | `bash experiments/smartcodec_20261208/run_smartcodec.sh` (DEV grid → pick → TEST → matched quality and Faster R-CNN → statistics → pooled-AP CIs → ROI coverage; resumes from cached rows and detections; about 10 h on the i3 with other jobs running); outputs `stats_test.json`, `stats_test_vs_S1.json`, `g1_verdict.json`, `g1_map_ci.json`, `roi_coverage_test.json` |
+| C71 | Coverage-based offset rule, secondary in-sample read on the existing TEST scenes | `bash experiments/coverage_rule_20261210/run_secondary.sh` (encodes `S3[qh-0.05,qbg0.0]` on TEST, links the other arms from `baselines_20261207`, matched quality, Faster R-CNN, pooled-AP CIs, then `secondary_read.py`; ~1.5 h); output `secondary_read.json` |
+| C72 | Smaller-device proxy: the node under a CPU quota of 2 and 1 logical CPUs | `bash experiments/ops/bench_cores_energy.sh cores` (pauses this repository's other jobs for ~8 min; needs the user systemd manager's cpu controller, `systemd-run --user --scope -p CPUQuota=...`) |
+| C73 | Final risk calibration (UCF-Crime, 99 / 101 split) and its sweep | `python3 evaluation/risk_calibration.py --ucf experiments/risk_calibration_20261206/features --meva experiments/risk_calibration_20261206/features_meva --out experiments/risk_calibration_20261206 --final` (features: `risk_features.py ucf`, ~10 h of download) |
+| C74 | Motion-triggered recording vs the calibrated rule (TEST half) | `python3 evaluation/motion_baseline.py` with the arguments in `experiments/ops/night_queue_20261210.sh` ("motion baseline, final settings") |
+| C75 | Coalesced archives under each risk model | `python3 evaluation/archive_coalescing.py` with the arguments in `experiments/ops/night_queue_20261210.sh` ("archive coalescing, final settings") |
+| C76 | 100-frame detection check (4.1) | `python3 evaluation/g1_calibration.py --stage map --out experiments/g1_map100_20261207 --map-frames 100`, then `python3 evaluation/g1_map_ci.py --out experiments/g1_map100_20261207` (`experiments/ops/queue_cpu_jobs.sh`) |
+| C77 | Node energy from the battery gauge (4.5) | `bash experiments/ops/bench_cores_energy.sh energy` (waits until the laptop has run on battery for 60 s, pauses this repository's other jobs, sets aside any attempt that sees mains power), then `python3 evaluation/energy_battery.py` |
+| C78 | MEVA corridor with the calibrated rule: day summary and storage cut with the archive term | `bash experiments/ops/run_g2_calibrated.sh` (G423 then G299), then `bash experiments/ops/corridor_reads_20261213.sh` (`w3_meva_summary.py`, `archive_cost.py --per-onset-from experiments/archive_cost_20261206/results.json`) |
+| C79 | Coalesced archives on the corridor | `experiments/ops/corridor_reads_20261213.sh` (`archive_coalescing.py` on the G423 feature links) |
+| C80 | Motion-triggered recording on the corridor (storage only) | `experiments/ops/corridor_reads_20261213.sh` (`motion_baseline.py --meva` on the G423 feature links; the MEVA-only mode needs the 2026-12-13 version) |
+| C81 | ADOC full day: storage cut with coalesced archives, G2 (pre-registered, `experiments/adoc_24h_20261211/PROTOCOL.md`) | `bash experiments/ops/run_adoc.sh` (one `evaluation/adoc_longrun.py` worker per 6 h part, then `evaluation/adoc_read.py --run <dir>/run --data <dir>/data --out <dir>/adoc_read.json`); needs ADOC v1.1 (licence form, University of Houston) |
+| C82 | ADOC states and onsets per model, day / night | same run (`adoc_read.json` `occupancy`) |
+| C83 | ADOC event read (coverage of the 855 annotated events) | same run (`adoc_read.json` `events`) |
+| C84 | ADOC night diagnosis (post-hoc) | `python3 evaluation/adoc_night_diag.py --run experiments/adoc_24h_20261211 --out experiments/adoc_24h_20261211/night_diag.json` (about 2 min; cuts are deleted) |
+| C85 | Coverage rule's pre-registered test on six new scenes | `bash experiments/new_scenes_20261211/run_new_scenes.sh` (downloads approved 2026-12-11; `prepare_sources.sh`, then `g1_calibration.py --scenes new --stage test` and `--stage map`, `g1_map_ci.py`, `experiments/coverage_rule_20261210/secondary_read.py --dev dev_coverage.json --out rule_test.json`) |
+| C86 | New-scene generalisation and 14-scene pooled statistics | same run as C85 (`run_new_scenes.sh`: TEST baselines B / C-zone / M-motion, `--stage map`, `g1_map_ci.py`, then `stats_report.py` on `bd_test*.csv` and `bd_pooled14*.csv`) |
+| 3.8 / 4.1 | Codec matrix (x264); 100-frame mAP | `python3 evaluation/g1_calibration.py --stage test --codec libx264 --out <dir>`; `python3 evaluation/g1_calibration.py --stage map --map-frames 100 --out <dir>` (queue: `experiments/ops/queue_cpu_jobs.sh`) |
+| Paper consistency (6.8) | Every number traced to a claims row | `python3 evaluation/audit_paper_numbers.py` (exit 0 = all traced or accepted) |
 
 ## Tests
 
 ```bash
 python3 evaluation/test_event_archive.py
+python3 evaluation/test_onnx_detector.py
+python3 evaluation/test_rate_allocator_equivalence.py
 python3 evaluation/test_risk_model.py
 python3 evaluation/test_camera_manager.py
 ```
 
-`test_temporal_policy.py`, `test_roi_recorder.py`, `test_rate_allocator_equivalence.py` and `test_phase4_sota.py` also run with pytest, or through a small runner that calls their `test_*` functions (pytest is not installed on the evaluation machine).
+`test_temporal_policy.py`, `test_roi_recorder.py` and `test_phase4_sota.py` also run with pytest, or through a small runner that calls their `test_*` functions (pytest is not installed on the evaluation machine).
 
 ## Still to do at submission (6.7 final)
 

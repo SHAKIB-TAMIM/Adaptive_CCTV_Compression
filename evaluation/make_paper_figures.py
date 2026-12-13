@@ -30,6 +30,8 @@ STATS = f"{E}/stats_20261207/g1_test.json"
 VERDICT = f"{E}/g1_calibration_20261117/g1_verdict.csv"
 COVER = f"{E}/g1_calibration_20261117/g1_map_ci.json"
 ARCHIVE = f"{E}/archive_cost_20261206/results.json"
+# the same archive term on the MEVA re-run with the calibrated (learned) risk rule; cameras appear as they finish
+ARCHIVE_CAL = f"{E}/archive_cost_cal_20261213/results.json"
 FOREN = f"{E}/forensics_v2_20261207/summary.json"
 RULE = f"{E}/forensics_v2_20261207/rule.json"
 
@@ -137,13 +139,33 @@ def fig_storage(out):
     ax.annotate(f"measured: {r2:.1f} onsets/h, {y2:+.0f} %", (r2, y2), xytext=(12, 14),
                 textcoords="offset points", fontsize=6.5, color=INK,
                 arrowprops={"arrowstyle": "-", "color": INK2, "linewidth": 0.6})
+    # calibrated rule: its own continuous-stream cut (thin dash-dot line) and measured point (open marker)
+    cal = json.load(open(ARCHIVE_CAL))["storage"] if os.path.exists(ARCHIVE_CAL) else {}
+    for cam, lab, col, ls, mk in spec:
+        if cam not in cal:
+            continue
+        c = cal[cam]
+        base = c["arms"]["W3-tuned"]["none"]["cut_pct"]
+        per = c["per_onset_mb"]["video"] / (c["uniform_gb_per_hour"] * 1000.0) * 100.0
+        ax.plot([0, r_max], [base, base - per * r_max], color=col, linestyle="-.", linewidth=0.9,
+                label=f"{lab.split(' (')[0].split(',')[0]}, calibrated rule")
+        r0, meas = c["onsets_per_hour"], c["arms"]["W3-tuned"]["video"]
+        lo, hi = meas["ci95"]
+        ax.errorbar(r0, meas["cut_pct"], yerr=[[meas["cut_pct"] - lo], [hi - meas["cut_pct"]]],
+                    fmt=mk, color=col, ms=5, capsize=2, elinewidth=1.1, mfc="white", mec=col, mew=1.1,
+                    zorder=5)
+        ax.annotate(f"calibrated rule: {r0:.1f} onsets/h, {meas['cut_pct']:+.0f} %", (r0, meas["cut_pct"]),
+                    xytext=(12, 1), textcoords="offset points", fontsize=6.5, color=INK,
+                    arrowprops={"arrowstyle": "-", "color": INK2, "linewidth": 0.6})
+        notes[cam + " calibrated"] = (base / per, r0, meas["cut_pct"])
     ax.text(1, -330, f"break-even: {be:.1f} (corridor), {be2:.1f} (gym) onsets/h",
             fontsize=6.5, color=INK2)
     ax.set_xlim(0, r_max)
     ax.set_ylim(-340, 100)
     ax.set_xlabel("CRITICAL onsets per hour")
     ax.set_ylabel("storage cut vs uniform (%)")
-    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.09), frameon=False, handlelength=2.2)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.065), frameon=False, handlelength=2.2,
+              labelspacing=0.3)
     style(ax, "both")
     fig.savefig(f"{out}/fig_storage.pdf")
     plt.close(fig)

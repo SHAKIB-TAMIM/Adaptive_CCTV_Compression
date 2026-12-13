@@ -30,7 +30,11 @@ PDF lives inside this folder; no file outside it is referenced.
 
 ## How to rebuild the PDF
 
-Requires TeX Live (pdflatex + bibtex). Inside this folder:
+Requires TeX Live (pdflatex + bibtex) and the bibliography style `IEEEtran.bst`
+(Debian/Ubuntu package `texlive-publishers`, or a copy in your personal TeX tree,
+`TEXMFHOME`). Without it bibtex writes an empty `main.bbl` and every citation
+prints as `[?]`, although pdflatex reports no error: check `kpsewhich IEEEtran.bst`.
+Inside this folder:
 
 ```bash
 pdflatex main.tex

@@ -34,6 +34,15 @@ only the ROI decision differs):
                                    rectangles, every frame; S3 offsets
   C-center[qh,qbg]                 fixed centre rectangle (middle half of
                                    width and height); S3 offsets
+Smart-codec emulation (weakness review, 2026-12-08; protocol in
+experiments/smartcodec_20261208/PREREGISTRATION.md):
+  M-motion[v,qh,qbg]               camera-side motion ROI instead of
+                                   detections: per-frame foreground boxes of
+                                   a MOG2 background model with variance
+                                   threshold v (motion_boxes); S3's offset
+                                   scheme, GOP 300 and ROI mechanism.
+                                   Smart codecs (Zipstream, H.265+) pair a
+                                   long GOP with motion-driven ROI.
 ROI-PSNR always uses the real detection boxes, whatever the arm encoded.
 
 Stage dev:   grid over S3 offsets on DEV segments -> ROI/global BD-rates.
@@ -75,6 +84,24 @@ SCENES = {
     "ucf_normal50": (UCF / "Normal/Normal_Videos_050_x264.mp4", None, (0, 450), (2000, 2900)),
     "day_person":   (TC / "day_person.mp4", "scale=720:-2:flags=area", (0, 150), (480, 974)),
     "night":        (TC / "night.mp4", "scale=720:-2:flags=area", (0, 150), (300, 607)),
+}
+# --scenes new: the scenes added on 2026-12-11 (tasks 3.1 / 3.2, the coverage
+# rule's test; experiments/new_scenes_20261211/PROTOCOL.md). Same recipe,
+# fixed before any of them was encoded: DEV [0, 450), TEST [600, min(n, 1500)).
+# MEVA 1080p is scaled to 720 lines, the resolution of the existing 1080p-sourced
+# scenes (day_person / night).
+NEW = ROOT / "experiments" / "new_scenes_20261211" / "sources"
+MEVA720 = "scale=-2:720:flags=area"
+SCENE_SETS = {
+    "g1": SCENES,
+    "new": {
+        "pets2006":     (NEW / "cdnet_PETS2006.mp4", None, (0, 450), (600, 1200)),
+        "winterStreet": (NEW / "cdnet_winterStreet.mp4", None, (0, 450), (600, 1500)),
+        "meva_G328":    (NEW / "meva_G328.mp4", MEVA720, (0, 450), (600, 1500)),
+        "meva_G339":    (NEW / "meva_G339.mp4", MEVA720, (0, 450), (600, 1500)),
+        "meva_G424":    (NEW / "meva_G424.mp4", MEVA720, (0, 450), (600, 1500)),
+        "meva_G436":    (NEW / "meva_G436.mp4", MEVA720, (0, 450), (600, 1500)),
+    },
 }
 CRFS = [20, 24, 28, 32, 36, 40]
 CODEC = "libx265"        # --codec: libx265 (G1 / baselines) or libx264 (codec matrix, 3.8)
@@ -168,7 +195,13 @@ def derived_cache(cache, kind):
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
     frames = json.loads(cache.read_text())
-    if kind == "det":
+    if kind.startswith("motion"):               # motion<var>: camera-side motion ROI
+        w, h, _, _ = nre.probe(str(seg_path(out, scene, split)))
+        data, st = motion_boxes(scene, split, seg_path(out, scene, split), w, h, int(kind[6:]))
+        assert len(data) == len(frames), (scene, split, len(data), len(frames))
+        sp = out / "derived_caches" / f"{scene}__{split}__{kind}.stats.json"
+        sp.write_text(json.dumps(st))
+    elif kind == "det":
         data = [{"frame_idx": f["frame_idx"],
                  "boxes": [dict(b, priority="high") for b in f["boxes"]]} for f in frames]
     else:
@@ -188,6 +221,83 @@ def derived_cache(cache, kind):
     tmp.write_text(json.dumps(data))
     os.replace(tmp, dst)
     return dst
+
+
+# ── smart-codec emulation: camera-side motion ROI (weakness review) ──────
+MOTION_W = 320            # px, analysis width (the node's motion measure works at 320 px)
+MOTION_WARM = 150         # source frames before the segment that warm the model up
+MOTION_MIN_FRAC = 0.001   # foreground component >= 0.1 % of the analysed frame
+
+
+def motion_boxes(scene, split, seg, w, h, var=16):
+    """Per-frame motion ROI as a camera's encoder would find it, without a
+    detector: OpenCV MOG2 background model (history 500, the default; variance
+    threshold var, default 16; shadows off) on the frame resized to <= 320 px wide, warmed
+    up on the MOTION_WARM source frames before the segment (the segment's own
+    first frames when it starts at frame 0); foreground mask opened 3 x 3 and
+    dilated 3 x 3 twice; connected components >= MOTION_MIN_FRAC of the frame
+    become boxes, scaled to the segment size. Causal after the warm-up.
+    Returns (cache entries, stats)."""
+    import math
+    import cv2
+    import numpy as np
+    src, scale, dev, test = SCENES[scene]
+    a = (dev if split == "dev" else test)[0]
+    sw = min(MOTION_W, w)
+    sh = max(1, int(round(h * sw / w)))
+    small = (lambda f: f) if sw == w else \
+        (lambda f: cv2.resize(f, (sw, sh), interpolation=cv2.INTER_AREA))
+    mog = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=var, detectShadows=False)
+    if a > 0:                                   # the camera was running before the clip
+        vf = (f"trim=start_frame={max(0, a - MOTION_WARM)}:end_frame={a},"
+              f"setpts=PTS-STARTPTS" + (f",{scale}" if scale else ""))
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(src), "-vf", vf, "-an",
+                              "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                             stdout=subprocess.PIPE)
+        while True:
+            buf = p.stdout.read(w * h * 3)
+            if len(buf) < w * h * 3:
+                break
+            mog.apply(small(np.frombuffer(buf, np.uint8).reshape(h, w, 3)))
+        p.stdout.close()
+        p.wait()
+    else:
+        cap = cv2.VideoCapture(str(seg))
+        for _ in range(MOTION_WARM):
+            ok, f = cap.read()
+            if not ok:
+                break
+            mog.apply(small(f))
+        cap.release()
+    k3 = np.ones((3, 3), np.uint8)
+    min_area = MOTION_MIN_FRAC * sw * sh
+    cap = cv2.VideoCapture(str(seg))
+    data, cover, any_box, i = [], [], 0, 0
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        fg = mog.apply(small(f))
+        fg = cv2.dilate(cv2.morphologyEx(fg, cv2.MORPH_OPEN, k3), k3, iterations=2)
+        n, _, st, _ = cv2.connectedComponentsWithStats((fg > 0).astype(np.uint8), connectivity=8)
+        boxes, m = [], np.zeros((sh, sw), bool)
+        for x, y, bw, bh, area in st[1:n]:
+            if area < min_area:
+                continue
+            m[y:y + bh, x:x + bw] = True
+            boxes.append({"bbox": [int(x * w / sw), int(y * h / sh),
+                                   min(w, math.ceil((x + bw) * w / sw)),
+                                   min(h, math.ceil((y + bh) * h / sh))],
+                          "priority": "high", "class": -1})
+        data.append({"frame_idx": i, "boxes": boxes})
+        cover.append(float(m.mean()))
+        any_box += bool(boxes)
+        i += 1
+    cap.release()
+    return data, {"frames": i, "frames_with_motion": any_box,
+                  "mean_box_cover": round(float(np.mean(cover)) if cover else 0.0, 4),
+                  "analysis_size": [sw, sh], "warm_frames": MOTION_WARM, "warm_from_source": a > 0,
+                  "min_frac": MOTION_MIN_FRAC, "var_threshold": var}
 
 
 # ── RateAllocator -> per-region qoffsets (task 2.16) ─────────────────────
@@ -351,6 +461,11 @@ def encode(arm, src, cache, dst, crf):
         qh = qm = float(body[1:])
         qbg = 0.0
         cache = derived_cache(cache, "det")
+    elif arm.startswith("M-motion"):            # M-motion[v<var>,qh<v>,qbg<v>]
+        v, qh_s, qbg_s = body.split(",")
+        qh, qbg = float(qh_s[2:]), float(qbg_s[3:])
+        qm = round(qh / 2, 4)
+        cache = derived_cache(cache, f"motion{int(v[1:])}")
     else:                                       # S3 / C-zone / C-center [qh<v>,qbg<v>]
         qh = float(body.split(",")[0][2:])
         qm = round(qh / 2, 4)
@@ -544,9 +659,12 @@ def main():
     p.add_argument("--map-frames", type=int, default=20)
     p.add_argument("--arms", default=None,
                    help="';'-separated arm list overriding the stage's default")
+    p.add_argument("--scenes", default="g1", choices=sorted(SCENE_SETS),
+                   help="scene set: g1 (the 8 G1 scenes) or new (added 2026-12-11)")
     a = p.parse_args()
-    global CODEC, MAP_FRAMES
+    global CODEC, MAP_FRAMES, SCENES
     CODEC, MAP_FRAMES = a.codec, a.map_frames
+    SCENES = SCENE_SETS[a.scenes]           # before the worker pool forks
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     if a.stage == "map":
@@ -563,6 +681,10 @@ def main():
     else:
         arms = ["A0-uniform", "S1-longgop", f"S3[qh{a.qh},qbg{a.qbg}]",
                 f"S5-allocator[qbg{a.qbg}]", "S4-composite"]
+    for v in sorted({a_[a_.index("[") + 2:a_.index(",")] for a_ in arms
+                     if a_.startswith("M-motion")}):     # once per segment, not per worker
+        for sc in SCENES:
+            derived_cache(out / "caches" / f"{sc}__{split}.json", f"motion{v}")
     jobs = [(sc, split, arm, crf, str(out)) for sc in SCENES for arm in arms for crf in CRFS]
     t0 = time.perf_counter()
     rows = run_jobs(out, jobs, a.workers, out / f"rows_{split}.jsonl")

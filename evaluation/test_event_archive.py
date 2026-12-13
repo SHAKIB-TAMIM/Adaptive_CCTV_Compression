@@ -22,8 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "edge-node"))
 sys.path.insert(0, HERE)
 
-from event_archive import (CLIP, EVENT, FRAMES, EventArchive, verify_archive,  # noqa: E402
-                           verify_content)
+from event_archive import (CLIP, EVENT, FRAMES, EventArchive, EvidenceRecorder,  # noqa: E402
+                           onset_union_seconds, verify_archive, verify_content, verify_onset)
+from temporal_policy import TimeWindowBuffer  # noqa: E402
 from forensic_chain import collect_event_files, verify_event, write_manifest  # noqa: E402
 
 W, H, FPS = 640, 360, 15
@@ -262,6 +263,96 @@ def test_legacy_jpeg_layout_manifest_unchanged():
     assert collect_event_files(d) == old_rule
     write_manifest(d)
     assert verify_event(d)[0]
+
+
+def _run_recorder(root, onset_frames, n, fps=10, pre_s=3.0, post_s=2.0, max_s=300.0,
+                  t0=1.0e9, stall=None, tag=""):
+    """The node's call order at `fps`: onset() on an onset frame, then
+    frame() for every frame, then the frame joins the pre-event buffer.
+    stall = (i, s): the loop stalls s seconds before frame i; frame ids
+    start at 1 (as after a node restart), times at t0."""
+    small = [np.full((36, 64, 3), (7 * i) % 256, np.uint8) for i in range(n)]
+    rec = EvidenceRecorder(root, "cam", pre_s, post_s, fps, max_s=max_s)
+    buf = TimeWindowBuffer(pre_s, max_frames=int(2 * pre_s * fps))
+    ids = {}
+    for i in range(n):
+        t = t0 + i / fps + (stall[1] if stall and i >= stall[0] else 0.0)
+        meta = {"frame_id": i + 1, "t": t, "rois": [], "risk": 0.9}
+        if i in onset_frames:
+            ev = {"event_id": f"event{tag}_{i}_cam", "onset_frame_id": i + 1, "onset_t": t,
+                  "risk": 0.9}
+            ids[ev["event_id"]] = rec.onset(ev, buf, (64, 36), t)
+        rec.frame(small[i], meta, t)
+        buf.append(t, {"frame": small[i], **meta})
+    rec.close()
+    assert not rec.join(120), "encode did not finish"
+    return ids
+
+
+def test_verify_onset_slow_loop_and_restart():
+    root = tempfile.mkdtemp(prefix="evslow_")
+    # onset at 5.0 s, window to 7.0 s; the loop stalls 0.9 s after 6.7 s, so the
+    # last frame inside the window is 0.3 s short of its end and the next
+    # frame (7.7 s) closes it: the window is covered
+    ids = _run_recorder(root, {50}, 100, stall=(68, 0.9))
+    ok, rep = verify_onset(root, "event_50_cam")
+    assert ok and rep["post_span_s"] == 2.0, rep
+    # a second node run into the same directory: frame ids restart at 1, an
+    # hour later; its onsets verify on their own frames only
+    ids2 = _run_recorder(root, {50}, 100, t0=1.0e9 + 3600, tag="b")
+    ok2, rep2 = verify_onset(root, "eventb_50_cam")
+    assert ok2 and [a["archive"] for a in rep2["archives"]] == ["eventb_50_cam"], rep2
+    assert ids == {"event_50_cam": "event_50_cam"} and ids2 == {"eventb_50_cam": "eventb_50_cam"}
+    shutil.rmtree(root)
+
+
+def test_recorder_coalesces_and_references():
+    root = tempfile.mkdtemp(prefix="evrec_")
+    # onsets at 10 s and 11 s overlap (one archive); 20 s is apart; 24 s opens
+    # a new archive whose pre-window frames (21-22 s) the 20 s archive holds
+    ids = _run_recorder(root, {100, 110, 200, 240}, 300)
+    assert ids == {"event_100_cam": "event_100_cam", "event_110_cam": "event_100_cam",
+                   "event_200_cam": "event_200_cam", "event_240_cam": "event_240_cam"}, ids
+    for ev_id in ids:
+        ok, rep = verify_onset(root, ev_id)
+        assert ok, rep
+    ev = json.load(open(os.path.join(root, "event_240_cam", EVENT)))
+    # the 24 s onset's 3 s buffer starts at frame 210 (or 211: float rounding of
+    # the 3.0 s boundary); the 20 s archive holds frames up to 221 (22.0 s)
+    ref = ev["pre_ref"]
+    assert ev["format"] == "video-v2" and len(ref) == 1 and ref[0]["archive_id"] == "event_200_cam" \
+        and ref[0]["first_frame_id"] in (210, 211) and ref[0]["last_frame_id"] == 221, ref
+    assert [o["event_id"] for o in json.load(open(os.path.join(root, "event_100_cam", EVENT)))["onsets"]] \
+        == ["event_100_cam", "event_110_cam"]
+    # every frame stored once, and stored time = the union of the windows
+    fids = [json.loads(l)["frame_id"] for d in sorted(set(ids.values()))
+            for l in open(os.path.join(root, d, FRAMES))]
+    assert len(fids) == len(set(fids)), "a frame was archived twice"
+    total, union, groups = onset_union_seconds([10.0, 11.0, 20.0, 24.0], 3.0, 2.0)
+    assert (total, union, groups) == (20.0, 15.0, 2)
+    n_arc = len(set(ids.values()))            # each archive adds its inclusive edge frames
+    assert abs(len(fids) / 10 - union) <= 2 * n_arc / 10, (len(fids), union, n_arc)
+
+
+def test_recorder_continues_long_episodes():
+    root = tempfile.mkdtemp(prefix="evrec_")
+    onsets = set(range(50, 200, 15))            # an onset every 1.5 s for 15 s
+    ids = _run_recorder(root, onsets, 260, max_s=4.0)
+    dirs = sorted(os.listdir(root))
+    assert len(dirs) >= 3 and any("_part" in d for d in dirs), dirs
+    for ev_id in ids:
+        ok, rep = verify_onset(root, ev_id)
+        assert ok, rep
+    conts = [json.load(open(os.path.join(root, d, EVENT)))["continues"] for d in dirs if "_part" in d]
+    assert all(c in dirs for c in conts), conts
+
+
+def test_onset_union_seconds():
+    assert onset_union_seconds([], 15, 10) == (0, 0.0, 0)
+    assert onset_union_seconds([100.0], 15, 10) == (25.0, 25.0, 1)
+    assert onset_union_seconds([100.0, 130.0], 15, 10) == (50.0, 50.0, 2)
+    assert onset_union_seconds([100.0, 110.0], 15, 10) == (50.0, 35.0, 1)
+    assert onset_union_seconds([5.0], 15, 10, start_t=0.0) == (15.0, 15.0, 1)
 
 
 if __name__ == "__main__":

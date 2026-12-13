@@ -152,8 +152,15 @@ def decode_all(seg_dir, segs, want):
 
 
 def check_archives(ev_root, pre_s, post_s):
-    """Check 5: every event archive the node wrote (video format, 2.17)."""
-    from event_archive import verify_archive
+    """Check 5: the node's event evidence (video archives, 2.17; coalesced,
+    format video-v2, 2026-12-07). Per archive: hash chain and content
+    (verify_archive), no frame-id gaps, recording starts at its first onset
+    (or right after the archive it continues). Per CRITICAL onset listed in
+    it: the onset's [t - pre_s, t + post_s] window is covered without gaps by
+    verified archives of its camera (event_archive.verify_onset: full pre_s
+    less 2 nominal periods + 0.5 s, or back to the node's first analysed
+    frame; full post_s unless cut short at shutdown)."""
+    from event_archive import verify_archive, verify_onset
     out = []
     if not ev_root.exists():
         return out
@@ -162,31 +169,36 @@ def check_archives(ev_root, pre_s, post_s):
         ev = json.loads((d / "event.json").read_text()) if (d / "event.json").exists() else {}
         lines = [json.loads(l) for l in (d / "frames.jsonl").read_text().splitlines()] \
             if (d / "frames.jsonl").exists() else []
-        pre = [l for l in lines if l["part"] == "pre"]
         post = [l for l in lines if l["part"] == "post"]
         ids = [l["frame_id"] for l in lines]
-        onset = ev.get("onset_t", 0.0)
-        fp = 1.0 / max(ev.get("fps_nominal", 15.0), 1e-6)
-        pre_span = (onset - pre[0]["t"]) if pre else 0.0
-        post_span = (post[-1]["t"] - post[0]["t"]) if post else 0.0
-        # full 15 s (less one loop period, 2 nominal periods + 0.5 s slack for
-        # a slow loop), or back to the node's first analysed frame (id 1)
-        pre_ok = (pre_span >= pre_s - 2 * fp - 0.5 or pre[0]["frame_id"] == 1) if pre \
-            else ev.get("onset_frame_id") == 1
-        c = {"event": d.name, "chain_and_content_ok": ok, "status": ev.get("status"),
-             "frames": ev.get("frames"), "decoded": rep.get("decoded"),
+        if ev.get("continues"):
+            prev = ev_root / ev["continues"] / "frames.jsonl"
+            prev_ids = [json.loads(l)["frame_id"] for l in prev.read_text().splitlines()] \
+                if prev.exists() else []
+            starts_ok = bool(ids) and bool(prev_ids) and ids[0] == prev_ids[-1] + 1
+        else:
+            starts_ok = bool(post) and post[0]["frame_id"] == ev.get("onset_frame_id")
+        onsets = ev.get("onsets") or ([ev] if ev.get("event_id") else [])
+        onset_checks = []
+        for o in onsets:
+            o_ok, o_rep = verify_onset(str(ev_root), o["event_id"])
+            onset_checks.append({"event_id": o["event_id"], "ok": o_ok,
+                                 **{k: o_rep.get(k) for k in ("archives", "frames", "pre_span_s",
+                                                               "post_span_s", "no_frame_id_gaps",
+                                                               "pre_ok", "post_ok", "error")}})
+        c = {"event": d.name, "format": ev.get("format"), "chain_and_content_ok": ok,
+             "status": ev.get("status"), "frames": ev.get("frames"), "decoded": rep.get("decoded"),
              "risk_model": ev.get("risk_model"), "lines": len(lines),
              "lines_with_score": sum(1 for l in lines if "score" in l),
              "no_frame_id_gaps": ids == list(range(ids[0], ids[0] + len(ids))) if ids else False,
-             "pre_span_s": round(pre_span, 2), "pre_span_ok": pre_ok,
-             "post_starts_at_onset": bool(post) and post[0]["frame_id"] == ev.get("onset_frame_id"),
-             "post_span_s": round(post_span, 2),
-             "post_span_ok": ev.get("post_truncated") or post_span >= post_s - 2 * fp,
+             "starts_ok": starts_ok, "continues": ev.get("continues"),
+             "pre_ref": ev.get("pre_ref") or [],
+             "onsets": [o["event_id"] for o in onsets], "onset_checks": onset_checks,
              "post_truncated": ev.get("post_truncated"),
              "bytes": {f.name: f.stat().st_size for f in d.iterdir()},
              "encode_s": ev.get("encode_s")}
-        c["ok"] = all(c[k] for k in ("chain_and_content_ok", "no_frame_id_gaps", "pre_span_ok",
-                                     "post_starts_at_onset", "post_span_ok"))
+        c["ok"] = (all(c[k] for k in ("chain_and_content_ok", "no_frame_id_gaps", "starts_ok"))
+                   and all(o["ok"] for o in onset_checks))
         out.append(c)
     return out
 
@@ -317,7 +329,8 @@ def main():
     tee = tee_ref["tee"]
 
     # ---- verification ------------------------------------------------------
-    res = {"input": str(inp.relative_to(ROOT)), "risk_model": model_name,
+    res = {"input": str(inp.relative_to(ROOT)) if inp.is_relative_to(ROOT) else str(inp),
+           "risk_model": model_name,
            "risk_model_settings": risk_settings,
            "frames_read": reads["n"], "wall_s": round(wall, 1),
            "stub_server": stub, "pushed": tee.n, "push_size_mismatches": tee.size_errors,
@@ -387,6 +400,9 @@ def main():
     res["arms"] = arms
     res["archive_checks"] = check_archives(out / "events", cs.PRE_EVENT_SECONDS,
                                            cs.POST_EVENT_SECONDS)
+    n_onsets = sum(1 for x, y in zip(tee.states, tee.states[1:])
+                   if y["state"] == STATE_CRITICAL and x["state"] != STATE_CRITICAL) \
+        + int(bool(tee.states) and tee.states[0]["state"] == STATE_CRITICAL)
     r, n = arms["roi"], arms["neutral"]
     res["checks"] = {
         "accounting_roi": r["frames_in_segments"] == tee.n == r["frames_decoded"],
@@ -401,10 +417,10 @@ def main():
         "encoder_restarts_bounded": len(starts) <= 1 + (len(tee.states) - 1)
         + int(wall // getattr(cs, "BITRATE_RESTART_MIN_S", 2.0)) + 1,
         "event_archives_ok": all(e["ok"] for e in res["archive_checks"]),
-        "one_archive_per_critical_onset": len(res["archive_checks"]) == sum(
-            1 for x, y in zip(tee.states, tee.states[1:])
-            if y["state"] == STATE_CRITICAL and x["state"] != STATE_CRITICAL)
-        + int(bool(tee.states) and tee.states[0]["state"] == STATE_CRITICAL),
+        # coalesced archives (video-v2): every onset listed in exactly one
+        # archive, at most one archive per onset
+        "every_critical_onset_archived": sum(len(e["onsets"]) for e in res["archive_checks"])
+        == n_onsets >= len(res["archive_checks"]),
         "archives_record_risk_model": all(
             e["risk_model"] == model_name
             and (model_name == "original" or e["lines_with_score"] == e["lines"])

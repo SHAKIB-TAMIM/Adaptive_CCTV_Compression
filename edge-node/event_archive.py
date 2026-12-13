@@ -31,6 +31,16 @@ the decoded source, encoded at ~45 fps on a 4-core CPU (faster than the
 Memory: queued frames stay referenced until encoded, so the worst case is
 the pre-buffer's frames plus the post frames not yet encoded (bounded by
 the 25 s window per open event).
+
+Coalescing (2026-12-07, EvidenceRecorder): each onset used to get its own
+archive with a copy of the whole pre-event buffer and its own post window,
+so onsets less than 25 s apart stored and encoded the same frames two or
+more times, with concurrent encodes. The nodes now keep one archive open per
+camera: an onset while it is open joins it (window extended, onset listed in
+event.json); a new archive stores only the frames no earlier archive holds
+and references the rest ("pre_ref"); verify_onset() checks one onset's full
+window across archives. Archived time is the union of the onsets' windows,
+not their sum (format video-v2; video-v1 archives verify as before).
 """
 
 import json
@@ -47,7 +57,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evaluation"))
 import perceptual_hash as ph  # noqa: E402
 
-FORMAT = "video-v1"
+FORMAT = "video-v2"          # v2: coalesced (onsets, pre_ref, continues); v1: one onset
 ARCHIVE_ENCODER = {"codec": "libx264", "crf": 18, "preset": "veryfast", "gop_s": 2.0}
 CLIP, FRAMES, EVENT = "archive.mp4", "frames.jsonl", "event.json"
 
@@ -70,6 +80,7 @@ class EventArchive:
         self.manifest = None
         self._closed = False
         self._q = queue.Queue()
+        self._lock = threading.Lock()          # event.json: capture loop and worker
         self._write_event_json()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -84,6 +95,12 @@ class EventArchive:
         if part not in self.written:
             raise ValueError(f"part must be 'pre' or 'post', not {part!r}")
         self._q.put((frame, part, meta))
+
+    def add_onset(self, onset):
+        """A further CRITICAL onset recorded by this (coalesced) archive."""
+        with self._lock:
+            self.event.setdefault("onsets", []).append(dict(onset))
+        self._write_event_json()
 
     def close(self, truncated=False):
         """End of the post window (truncated=True: cut short at shutdown)."""
@@ -169,15 +186,230 @@ class EventArchive:
                 print(f"[forensic-chain] manifest failed: {e}")
 
     def _write_event_json(self):
-        doc = {"format": FORMAT, **self.event, "status": self.status,
-               "fps_nominal": self.fps, "size": [self.w, self.h],
-               "encoder": self.enc, "frames": dict(self.written),
-               "post_truncated": self.truncated, "encode_s": self.encode_s,
-               "error": self.error, "signature": ph.VERSION, "files": [CLIP, FRAMES, EVENT]}
-        tmp = os.path.join(self.dir, EVENT + ".part")
-        with open(tmp, "w") as f:
-            json.dump(doc, f, indent=1)
-        os.replace(tmp, os.path.join(self.dir, EVENT))
+        with self._lock:
+            doc = {"format": FORMAT, **self.event, "status": self.status,
+                   "fps_nominal": self.fps, "size": [self.w, self.h],
+                   "encoder": self.enc, "frames": dict(self.written),
+                   "post_truncated": self.truncated, "encode_s": self.encode_s,
+                   "error": self.error, "signature": ph.VERSION, "files": [CLIP, FRAMES, EVENT]}
+            doc = json.loads(json.dumps(doc))          # a snapshot (onsets may grow)
+            tmp = os.path.join(self.dir, EVENT + ".part")
+            with open(tmp, "w") as f:
+                json.dump(doc, f, indent=1)
+            os.replace(tmp, os.path.join(self.dir, EVENT))
+
+
+class EvidenceRecorder:
+    """CRITICAL-event evidence of one camera, with coalesced archives.
+
+    One archive is open at a time. An onset while it is open joins it: the
+    window is extended to onset + post_s and the onset is listed in the
+    archive's event.json ("onsets"). An onset with no archive open opens one
+    holding the pre-event buffer minus the frames that earlier archives
+    already hold; those are referenced by archive id and frame-id range
+    ("pre_ref"). An archive that has been open for max_s closes and recording
+    continues in a new one that references it ("continues"), so manifests
+    are never held back for long. Every onset keeps its own event id; the
+    archived time is the union of the onsets' [t - pre_s, t + post_s]
+    windows. The capture loop calls onset() at a CRITICAL onset, then
+    frame() with every analysed frame, close() at shutdown."""
+
+    def __init__(self, root, camera_id, pre_s, post_s, fps, encoder=None, max_s=300.0):
+        self.root, self.camera_id = root, camera_id
+        self.pre_s, self.post_s, self.fps = float(pre_s), float(post_s), float(fps)
+        self.encoder, self.max_s = encoder, float(max_s)
+        self.cur = None          # the open archive: arc, id, base, part, until, t0, size
+        self.held = []           # recent archives' frame-id ranges: [id, first, last]
+        self.archives = []       # EventArchive objects whose encode may still run
+
+    @property
+    def open_id(self):
+        return self.cur["id"] if self.cur else None
+
+    def onset(self, event, pre_buffer, size, now_t):
+        """event: the onset record (event_id, onset_frame_id, onset_t, ...);
+        pre_buffer: the pre-event buffer's entries ({"frame", **meta}, oldest
+        first). Returns the id of the archive recording the onset's window."""
+        event = dict(event)
+        if self.cur is not None:
+            self.cur["until"] = max(self.cur["until"], now_t + self.post_s)
+            self.cur["arc"].add_onset(event)
+            return self.cur["id"]
+        def holder(fid):
+            return next((h[0] for h in self.held if h[1] <= fid <= h[2]), None)
+
+        new, pre_ref = [], []
+        for e in pre_buffer:
+            arc_id = holder(e["frame_id"])
+            if arc_id is None:
+                new.append(e)
+            elif pre_ref and pre_ref[-1]["archive_id"] == arc_id \
+                    and pre_ref[-1]["last_frame_id"] == e["frame_id"] - 1:
+                pre_ref[-1]["last_frame_id"] = e["frame_id"]
+            else:
+                pre_ref.append({"archive_id": arc_id, "first_frame_id": e["frame_id"],
+                                "last_frame_id": e["frame_id"]})
+        self._open(event["event_id"], event["event_id"], 1, event, size, now_t,
+                   now_t + self.post_s, pre_ref=pre_ref)
+        for e in new:
+            self._add(e["frame"], {k: v for k, v in e.items() if k != "frame"}, "pre")
+        return self.cur["id"]
+
+    def frame(self, frame, meta, now_t):
+        """Every analysed frame (after onset() for an onset frame): recorded
+        while an archive is open; the archive closes when its window ends."""
+        cur = self.cur
+        if cur is None:
+            return
+        if now_t - cur["t0"] >= self.max_s and now_t < cur["until"]:
+            cur["arc"].close()
+            carry = {k: cur["arc"].event[k] for k in ("risk_model",) if k in cur["arc"].event}
+            self._open(f"{cur['base']}_part{cur['part'] + 1}", cur["base"], cur["part"] + 1,
+                       {"event_id": None, **carry}, cur["size"], now_t, cur["until"],
+                       continues=cur["id"])
+        self._add(frame, meta, "post")
+        if now_t >= self.cur["until"]:
+            self.cur["arc"].close()
+            print(f"[evidence] window complete: {self.cur['id']} "
+                  f"({len(self.cur['arc'].event.get('onsets', []))} onset(s), encoding in background)")
+            self.cur = None
+
+    def close(self, truncated=True):
+        """Shutdown: close the open archive (its window cut short)."""
+        if self.cur is not None:
+            self.cur["arc"].close(truncated=truncated)
+            self.cur = None
+
+    def join(self, timeout=None):
+        """Wait for the encodes; returns the archives still running."""
+        return [a for a in self.archives if not a.join(timeout)]
+
+    def _open(self, arc_id, base, part, event, size, now_t, until, pre_ref=None, continues=None):
+        doc = dict(event, archive_id=arc_id, camera_id=self.camera_id,
+                   pre_seconds=self.pre_s, post_seconds=self.post_s, max_seconds=self.max_s,
+                   onsets=[event] if event.get("event_id") else [],
+                   pre_ref=pre_ref or [], continues=continues)
+        arc = EventArchive(os.path.join(self.root, arc_id), doc, fps=self.fps, size=size,
+                           encoder=self.encoder)
+        self.archives = [a for a in self.archives if not a.done] + [arc]
+        self.cur = {"arc": arc, "id": arc_id, "base": base, "part": part, "until": until,
+                    "t0": now_t, "size": size}
+
+    def _add(self, frame, meta, part):
+        self.cur["arc"].add(frame, meta, part)
+        fid = meta["frame_id"]
+        if self.held and self.held[-1][0] == self.cur["id"]:
+            self.held[-1][2] = fid
+        else:
+            self.held.append([self.cur["id"], fid, fid])
+        # ranges older than the pre-event window can never be referenced again
+        horizon = fid - int(2 * self.pre_s * self.fps) - 1
+        self.held = [h for h in self.held if h[2] >= horizon]
+
+
+def onset_union_seconds(onset_ts, pre_s, post_s, start_t=None, end_t=None):
+    """Archived seconds for a list of onset times: (sum of the windows, as
+    one archive per onset; union of the windows, as coalesced archives;
+    number of coalesced archives). Windows are clipped to [start_t, end_t]."""
+    wins = []
+    for t in sorted(onset_ts):
+        a, b = t - pre_s, t + post_s
+        if start_t is not None:
+            a = max(a, start_t)
+        if end_t is not None:
+            b = min(b, end_t)
+        if b > a:
+            wins.append((a, b))
+    total = sum(b - a for a, b in wins)
+    union, groups, cur = 0.0, 0, None
+    for a, b in wins:
+        if cur is None or a > cur[1]:
+            if cur is not None:
+                union += cur[1] - cur[0]
+            cur, groups = [a, b], groups + 1
+        else:
+            cur[1] = max(cur[1], b)
+    if cur is not None:
+        union += cur[1] - cur[0]
+    return total, union, groups
+
+
+def _archives_in(root):
+    out = {}
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if os.path.isfile(os.path.join(d, EVENT)):
+            try:
+                out[name] = (d, json.load(open(os.path.join(d, EVENT))))
+            except Exception:
+                continue
+    return out
+
+
+def find_onset(root, event_id):
+    """(archive directory, onset record) of an onset: its own archive or the
+    coalesced archive that lists it; (None, None) if not found."""
+    for name, (d, ev) in _archives_in(root).items():
+        for o in ev.get("onsets") or ([ev] if ev.get("event_id") else []):
+            if o.get("event_id") == event_id:
+                return d, dict(o, pre_seconds=ev.get("pre_seconds"), post_seconds=ev.get("post_seconds"))
+    return None, None
+
+
+def verify_onset(root, event_id, slack_frames=2, slack_s=0.5, margin_s=5.0):
+    """One onset's evidence window [t - pre_s, t + post_s], across the archives
+    of its camera that hold frames of it (the onset's archive, the ones its
+    pre_ref names, continuations): each must verify (verify_archive), and
+    their frames must cover the window without frame-id gaps. Coverage runs
+    to the recorded frame on either side of the window when there is one
+    (the frame that closed the window is usually just after it); frames are
+    gathered within margin_s of the window by wall-clock time, as frame ids
+    restart with the node. The window may start at the node's first
+    analysed frame (id 1) and end early when the archive was truncated at
+    shutdown. Returns (ok, report)."""
+    d, onset = find_onset(root, event_id)
+    if d is None:
+        return False, {"event_id": event_id, "error": "onset not found"}
+    t_on, pre_s, post_s = onset["onset_t"], onset["pre_seconds"], onset["post_seconds"]
+    lo, hi = t_on - pre_s, t_on + post_s
+    archives = _archives_in(root)
+    own = archives[os.path.basename(d)][1]
+    cam = own.get("camera_id")
+    fp = 1.0 / max(float(own.get("fps_nominal") or 15.0), 1e-6)
+    frames, src = {}, {}            # frame_id -> t, frame_id -> archive name
+    for name, (ad, ev) in archives.items():
+        if ev.get("camera_id") != cam:
+            continue
+        try:
+            lines = [json.loads(l) for l in open(os.path.join(ad, FRAMES))]
+        except OSError:
+            continue
+        for l in lines:
+            if lo - margin_s <= l["t"] <= hi + margin_s:
+                frames[l["frame_id"]], src[l["frame_id"]] = l["t"], name
+    win = sorted(f for f, t in frames.items() if lo - 1e-6 <= t <= hi + 1e-6)
+    rep = {"event_id": event_id, "archive": os.path.basename(d), "frames": len(win)}
+    if not win:
+        return False, dict(rep, archives=[], error="no frames in the window")
+    before, after = win[0] - 1, win[-1] + 1
+    cov_lo = frames[before] if before in frames else frames[win[0]]
+    cov_hi = frames[after] if after in frames else frames[win[-1]]
+    used, truncated = [], False
+    for name in sorted({src[f] for f in win + [x for x in (before, after) if x in frames]}):
+        ad, ev = archives[name]
+        ok, _ = verify_archive(ad)
+        used.append({"archive": name, "ok": ok,
+                     "frames_in_window": sum(1 for f in win if src[f] == name)})
+        truncated |= bool(ev.get("post_truncated"))
+    rep["archives"] = used
+    rep["no_frame_id_gaps"] = win == list(range(win[0], win[-1] + 1))
+    rep["pre_span_s"] = round(min(t_on - cov_lo, pre_s), 2)
+    rep["post_span_s"] = round(min(cov_hi - t_on, post_s), 2)
+    rep["pre_ok"] = rep["pre_span_s"] >= pre_s - slack_frames * fp - slack_s or win[0] == 1
+    rep["post_ok"] = truncated or rep["post_span_s"] >= post_s - slack_frames * fp
+    rep["archives_ok"] = all(u["ok"] for u in used)
+    ok = rep["no_frame_id_gaps"] and rep["pre_ok"] and rep["post_ok"] and rep["archives_ok"]
+    return ok, rep
 
 
 def verify_archive(ev_dir):

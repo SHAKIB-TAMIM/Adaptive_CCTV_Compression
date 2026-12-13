@@ -35,10 +35,24 @@ LOCAL = [
     ("thesis_clips", "crowd", "data/thesis_clips/crowd.mp4"),
     ("thesis_clips", "motion_only", "data/thesis_clips/motion_only.mp4"),
 ]
+# new scenes (tasks 3.1 / 3.2): the DEV and TEST segments cut from the sources, as the G1 harness reads them
+NEW = "experiments/new_scenes_20261211/run/segments"
+NEW_SCENES = [("cdnet2014", "baseline/PETS2006", "pets2006"),
+              ("cdnet2014", "nightVideos/winterStreet", "winterStreet"),
+              ("meva", "G328 2018-03-07 11:00 (school)", "meva_G328"),
+              ("meva", "G339 2018-03-07 11:00 (school)", "meva_G339"),
+              ("meva", "G424 2018-03-07 11:00 (school)", "meva_G424"),
+              ("meva", "G436 2018-03-07 11:00 (school)", "meva_G436")]
+LOCAL += [(ds, f"{name} {split.upper()}", f"{NEW}/{key}__{split}.mp4")
+          for ds, name, key in NEW_SCENES for split in ("dev", "test")]
+# ADOC v1.1 (task 3.3's 24 h figure): the four parts of the one-day recording. Licence: internal
+# research use, no redistribution; only names, sizes and checksums are listed here.
+LOCAL += [("adoc", f"part{i}", f"experiments/adoc_24h_20261211/data/part{i}.avi") for i in range(1, 5)]
 STREAMED = [
     ("meva", "G423 2018-03-07", "experiments/phase2_meva_longrun_20261117/G423/clip_list.json"),
     ("meva", "G299 2018-03-07", "experiments/phase2_meva_longrun_20261117/G299/clip_list.json"),
     ("ucf_crime_test", "calibration manifest", "experiments/risk_calibration_20261206/features/ucf_manifest.json"),
+    ("meva", "new-scene sources G328 / G339 / G424 / G436", "experiments/new_scenes_20261211/meva_clips.json"),
 ]
 
 
@@ -80,7 +94,8 @@ def main():
         if not path.exists():
             continue
         items = json.loads(path.read_text())
-        size = sum(x.get("size", 0) for x in items) if isinstance(items, list) else 0
+        vals = items.values() if isinstance(items, dict) else items if isinstance(items, list) else []
+        size = sum(x.get("size", 0) for x in vals if isinstance(x, dict))
         rows.append({"dataset": ds, "sequence": f"{name} ({len(items)} items)", "path": rel,
                      "status": "streamed (not kept)", "bytes": size or "",
                      "sha256": sha256(path)})

@@ -110,7 +110,18 @@ class RateAllocator:
         if crop.size == 0:
             return 0.3
 
-        gray = np.mean(crop, axis=2) if len(crop.shape) == 3 else crop.astype(float)
+        if crop.ndim == 3 and crop.shape[2] == 3 and crop.dtype == np.uint8:
+            # The values of np.mean(crop, axis=2), about 5x faster (real-time
+            # follow-up of task 4.4: ~170 ms per 1080p crowd frame -> ~35 ms).
+            # The channel sum of uint8 is exact in uint16 and in float64, and
+            # np.mean also ends with a true division by 3, so the result is
+            # bit-identical (evaluation/test_rate_allocator_equivalence.py).
+            s = np.add(crop[..., 0], crop[..., 1], dtype=np.uint16)
+            s += crop[..., 2]
+            gray = s.astype(np.float64)
+            gray /= 3.0
+        else:
+            gray = np.mean(crop, axis=2) if len(crop.shape) == 3 else crop.astype(float)
         variance = float(np.var(gray))
         # Normalize: low variance → 0.1, high variance → 1.0
         normalized = 0.1 + 0.9 * min(variance / 2000.0, 1.0)

@@ -96,19 +96,23 @@ def scores(flags, frames):
     return float(np.mean(aps)), _ap(npos_all, pooled)
 
 
-def coverage(out, scene, win=15, max_regions=8, pad=8, min_size=64):
-    """Mechanism stats for one TEST segment, using the exact ROI regions the
+def coverage(out, scene, win=15, max_regions=8, pad=8, min_size=64, cache_path=None,
+             split="test"):
+    """Mechanism stats for one segment (default TEST), using the exact ROI regions the
     G1 S3 encodes used (native_roi_encoder graph mode: per 15-frame window,
     union of all cached boxes -> merge_boxes; every cached box, 'low'
     included, becomes an ROI because addroi_chain maps it to q_med):
       roi_area_pct     mean share of the frame inside an ROI region;
       unprotected_pct  share of Faster R-CNN reference objects (the G1
                        pseudo ground truth) less than half covered by an
-                       ROI region, i.e. coded at the BACKGROUND offset."""
+                       ROI region, i.e. coded at the BACKGROUND offset.
+    cache_path: another box cache in the same format (e.g. the motion boxes
+    of an M-motion arm); default the S3 detection cache.
+    split="dev": ROI area only (the coverage rule's band, no reference objects)."""
     import cv2
     import native_roi_encoder as nre
-    cache = json.loads((out / "caches" / f"{scene}__test.json").read_text())
-    cap = cv2.VideoCapture(str(out / "segments" / f"{scene}__test.mp4"))
+    cache = json.loads(Path(cache_path or out / "caches" / f"{scene}__{split}.json").read_text())
+    cap = cv2.VideoCapture(str(out / "segments" / f"{scene}__{split}.mp4"))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
@@ -123,6 +127,8 @@ def coverage(out, scene, win=15, max_regions=8, pad=8, min_size=64):
             m[int(y1):int(y2), int(x1):int(x2)] = True
         masks.append(m)
         areas.append((b - a) * m.mean())
+    if split != "test":
+        return {"frame_wh": [W, H], "roi_area_pct": round(100 * sum(areas) / n, 2)}
     ref = json.loads((out / "frcnn" / f"frcnn_ref_{scene}__test.json").read_text())
     tot, unprot, by_cls = 0, 0, {}
     for fi, dets in zip(ref["idx"], ref["dets"]):

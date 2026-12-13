@@ -1,5 +1,9 @@
 import cv2
+import importlib.util
 import os
+from pathlib import Path
+
+import numpy as np
 
 # COCO vehicle class IDs
 VEHICLE_CLASSES = {2, 3, 5, 6, 7}  # car, motorcycle, bus, train, truck
@@ -45,6 +49,8 @@ def create_detector(model_type='yolo', model_path='yolov8n.pt', **kwargs):
         raise ValueError(f"Unknown detector '{model_type}'. Available: {sorted(DETECTOR_REGISTRY)}")
     if model_type == 'yolo':
         return cls(model_type=model_type, model_path=model_path, **kwargs)
+    if model_type == 'yolo-onnx':
+        return cls(model_path=model_path, **kwargs)
     return cls(**kwargs)
 
 
@@ -72,6 +78,67 @@ class YoloDetector(BaseDetector):
                     "priority": self.priority_for_class(cls_id),
                     "class": cls_id
                 })
+        return rects
+
+
+@register_detector('yolo-onnx')
+class OnnxYoloDetector(BaseDetector):
+    """YOLOv8n on ONNX Runtime (CPU), a faster backend for the edge node.
+
+    The pipeline is YoloDetector's (ultralytics predict on one BGR frame):
+    rectangular letterbox to 640 (stride 32, pad 114), BGR->RGB, /255, the
+    fused network exported by export_onnx.py, ultralytics'
+    non_max_suppression (IoU 0.7, class-aware, at most 300 boxes) and
+    scale_boxes. Only the network's kernels differ (ONNX Runtime instead of
+    PyTorch); evaluation/test_onnx_detector.py measures the agreement. The
+    evaluations use YoloDetector; this backend is opt-in (--detector yolo-onnx).
+    A .pt model_path selects the .onnx next to it, exported on first use."""
+    name = "yolo-yolov8n-onnxruntime"
+
+    def __init__(self, model_path='yolov8n.onnx', threads=None, imgsz=640, iou=0.7, max_det=300):
+        import onnxruntime as ort
+        import torch
+        from ultralytics.data.augment import LetterBox
+        from ultralytics.utils import nms, ops
+        path = Path(model_path)
+        if path.suffix == ".pt":
+            path = path.with_suffix(".onnx")
+        if not path.exists():
+            weights = path.with_suffix(".pt")
+            if not weights.exists():
+                raise FileNotFoundError(f"{path} (and no {weights.name} to export it from)")
+            spec = importlib.util.spec_from_file_location(
+                "export_onnx", Path(__file__).with_name("export_onnx.py"))
+            exporter = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(exporter)
+            print(f"[detector] exporting {weights} -> {path}")
+            exporter.export(weights, path)
+        so = ort.SessionOptions()
+        if threads:
+            so.intra_op_num_threads = int(threads)
+        self.session = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        self.letterbox = LetterBox((imgsz, imgsz), auto=True, stride=32)
+        self._torch, self._nms, self._ops = torch, nms, ops
+        self.iou, self.max_det = iou, max_det
+        self.model_path = str(path)
+
+    def detect(self, frame, conf=0.25):
+        im = self.letterbox(image=frame)
+        x = np.ascontiguousarray(im[None, :, :, ::-1].transpose(0, 3, 1, 2)).astype(np.float32)
+        x /= 255
+        pred = self.session.run(None, {self.input_name: x})[0]
+        det = self._nms.non_max_suppression(self._torch.from_numpy(pred), conf, self.iou, None, False,
+                                            max_det=self.max_det, nc=0, end2end=False)[0]
+        det[:, :4] = self._ops.scale_boxes(x.shape[2:], det[:, :4], frame.shape)
+        rects = []
+        for x1, y1, x2, y2, _score, cls in det.tolist():
+            cls_id = int(cls)
+            rects.append({
+                "bbox": [int(x1), int(y1), int(x2), int(y2)],
+                "priority": self.priority_for_class(cls_id),
+                "class": cls_id
+            })
         return rects
 
 

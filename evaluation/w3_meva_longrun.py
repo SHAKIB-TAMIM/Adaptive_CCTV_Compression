@@ -388,6 +388,12 @@ def main():
                "storage_measured": (i % a.storage_every == 0), "risk_model": model_name}
         if runs and runs[0]["state"] == STATE_CRITICAL and not contiguous:
             row["critical_onsets"] += 1
+        # onset times (s from the clip start), for the coalesced archive cost
+        # (event_archive.EvidenceRecorder; archive_cost.py), 2026-12-07
+        row["critical_onset_s"] = [round(r["a"] / LOOP_FPS, 3) for x, r in zip(runs, runs[1:])
+                                   if r["state"] == STATE_CRITICAL]
+        if runs and runs[0]["state"] == STATE_CRITICAL and not contiguous:
+            row["critical_onset_s"].insert(0, round(runs[0]["a"] / LOOP_FPS, 3))
         seg_cache = {}   # identical (state, fps, gop, res) segments encoded once
         for name, arm in (ARMS.items() if row["storage_measured"] else []):
             if "uniform" not in row["bytes"]:

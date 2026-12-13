@@ -20,12 +20,22 @@ Part B - storage cuts with the archive term, from the MEVA long run:
 over the storage-measured clips (ratio estimator, as w3_meva_summary), with
 a 95 % clip-bootstrap CI (2000 resamples, seed 0). Archives are triggered by
 the analysis state machine, so a clip's onsets are its `critical_onsets`
-for both W3 arms. Concurrent archives are counted in full, as the node
-writes each event's pre-buffer and post window independently.
+for both W3 arms. Per onset ("video"): every onset is charged a full 25 s
+archive, as the nodes wrote them until 2026-12-07. Coalesced
+("video_coalesced", event_archive.EvidenceRecorder): a clip is charged the
+seconds of the union of the onsets' [t - 15 s, t + 10 s] windows that fall
+in it (windows cross clip boundaries within a run of contiguous clips) at
+the measured bytes per archived second; needs the onset times
+(`critical_onset_s`) that w3_meva_longrun.py logs since 2026-12-07, and is
+reported on the clips that have them, next to the per-onset charge on the
+same clips.
 
 Usage:
   python3 evaluation/archive_cost.py --out experiments/archive_cost_20261206 \
       --source G299=/path/g299_excerpt.avi --source G423=/path/g423_excerpt.avi
+  # Part B again (e.g. after a MEVA re-run), Part A from an earlier run:
+  python3 evaluation/archive_cost.py --out <dir> --per-onset-from <dir>/results.json \
+      --meva <long-run dir>
 """
 
 import argparse
@@ -153,17 +163,87 @@ def clips(cam):
     return [r for r in rows if r.get("storage_measured") and r["bytes"].get("uniform")]
 
 
-def cut(rows, arm, b_onset):
+def archived_seconds(rows, pre_s=PRE / LOOP_FPS, post_s=POST / LOOP_FPS):
+    """Coalesced archives (video-v2): per clip key, the seconds of the union
+    of the onsets' [t - pre_s, t + post_s] windows inside the clip. Rows are
+    in processing order; windows cross clip boundaries within a run of
+    contiguous clips and are clipped at the run's ends. None for clips
+    without onset times."""
+    out, chain = {}, []
+
+    def flush():
+        if not chain:
+            return
+        a0 = chain[0]["start_s"]
+        b0 = chain[-1]["start_s"] + chain[-1]["duration_s"]
+        wins = []
+        for t in sorted(r["start_s"] + x for r in chain for x in r["critical_onset_s"]):
+            a, b = max(t - pre_s, a0), min(t + post_s, b0)
+            if b <= a:
+                continue
+            if wins and a <= wins[-1][1]:
+                wins[-1][1] = max(wins[-1][1], b)
+            else:
+                wins.append([a, b])
+        for r in chain:
+            ca, cb = r["start_s"], r["start_s"] + r["duration_s"]
+            out[r["key"]] = sum(max(0.0, min(b, cb) - max(a, ca)) for a, b in wins)
+        chain.clear()
+
+    for r in rows:
+        if "critical_onset_s" not in r:
+            flush()
+            out[r["key"]] = None
+            continue
+        if not r.get("contiguous_with_prev"):
+            flush()
+        chain.append(r)
+    flush()
+    return out
+
+
+def cut(rows, arm, b_onset, per_s=None):
+    """per_s: charge coalesced archives (archive_s x bytes per archived second)
+    instead of b_onset per onset."""
     u = sum(r["bytes"]["uniform"] for r in rows)
-    a = sum(r["bytes"][arm] + r["critical_onsets"] * b_onset for r in rows)
+    a = sum(r["bytes"][arm] + (r["archive_s"] * per_s if per_s is not None
+                               else r["critical_onsets"] * b_onset) for r in rows)
     return 1 - a / u
 
 
-def boot(rows, arm, b_onset, n=2000, seed=0):
+def boot(rows, arm, b_onset, per_s=None, n=2000, seed=0):
     rng = np.random.default_rng(seed)
-    v = [cut([rows[i] for i in rng.integers(0, len(rows), len(rows))], arm, b_onset)
+    v = [cut([rows[i] for i in rng.integers(0, len(rows), len(rows))], arm, b_onset, per_s)
          for _ in range(n)]
     return [round(100 * float(np.percentile(v, 2.5)), 1), round(100 * float(np.percentile(v, 97.5)), 1)]
+
+
+def coalesced(rows, all_rows, b_onset):
+    """Per-onset vs coalesced archive charge on the storage clips that have
+    onset times."""
+    arch = archived_seconds(all_rows)
+    sub = [dict(r, archive_s=arch.get(r["key"])) for r in rows]
+    sub = [r for r in sub if r["archive_s"] is not None]
+    if not sub:
+        return None
+    hours = sum(r["duration_s"] for r in sub) / 3600
+    per_s = b_onset / ((PRE + POST) / LOOP_FPS)
+    onsets = sum(r["critical_onsets"] for r in sub)
+    res = {"clips": len(sub), "hours": round(hours, 3), "critical_onsets": onsets,
+           "archive_s_per_onset_charge": round(onsets * (PRE + POST) / LOOP_FPS, 1),
+           "archive_s_coalesced": round(sum(r["archive_s"] for r in sub), 1), "arms": {}}
+    res["archived_time_saving_pct"] = round(
+        100 * (1 - res["archive_s_coalesced"] / res["archive_s_per_onset_charge"]), 1) \
+        if onsets else None
+    for arm in ARMS:
+        res["arms"][arm] = {
+            "per_onset": {"cut_pct": round(100 * cut(sub, arm, b_onset), 1),
+                          "ci95": boot(sub, arm, b_onset)},
+            "coalesced": {"cut_pct": round(100 * cut(sub, arm, b_onset, per_s), 1),
+                          "ci95": boot(sub, arm, b_onset, per_s),
+                          "archive_gb_per_hour": round(res["archive_s_coalesced"] * per_s
+                                                       / hours / 1e9, 3)}}
+    return res
 
 
 def part_b(per_onset):
@@ -193,22 +273,34 @@ def part_b(per_onset):
         cam_out["archive_pct_of_uniform_by_onsets_per_hour"] = {
             fmt: {str(k): round(100 * k * bo[f"{fmt}_mb_per_onset"] * 1e6 / (uni_gb_h * 1e9), 1)
                   for k in (1, 2, 5, 10, 20, 73)} for fmt in ("jpeg", "video")}
+        all_rows = [json.loads(l) for l in (MEVA / cam / "clips.jsonl").read_text().splitlines()]
+        cam_out["video_coalesced"] = coalesced(rows, all_rows, bo["video_mb_per_onset"] * 1e6)
         out[cam] = cam_out
     return out
 
 
 def main():
+    global MEVA
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", required=True)
     p.add_argument("--source", action="append", default=[], help="CAM=path (1080p clip)")
     p.add_argument("--windows", type=int, default=3)
+    p.add_argument("--per-onset-from", default="",
+                   help="skip Part A: reuse per_onset from this results.json")
+    p.add_argument("--meva", default=str(MEVA), help="MEVA long-run directory (Part B)")
     a = p.parse_args()
+    MEVA = Path(a.meva)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="arc_work_"))
     sources = [(s.split("=", 1)[0], Path(s.split("=", 1)[1])) for s in a.source]
-    res = {"encoder": ARCHIVE_ENCODER, "loop_fps": LOOP_FPS, "pre_frames": PRE, "post_frames": POST}
-    res["per_onset"] = part_a(sources, work, a.windows)
+    res = {"encoder": ARCHIVE_ENCODER, "loop_fps": LOOP_FPS, "pre_frames": PRE, "post_frames": POST,
+           "meva": str(MEVA)}
+    if a.per_onset_from:
+        res["per_onset"] = json.loads(Path(a.per_onset_from).read_text())["per_onset"]
+        res["per_onset_from"] = a.per_onset_from
+    else:
+        res["per_onset"] = part_a(sources, work, a.windows)
     res["storage"] = part_b(res["per_onset"])
     shutil.rmtree(work, ignore_errors=True)
     (out / "results.json").write_text(json.dumps(res, indent=1))
@@ -222,6 +314,15 @@ def main():
             print(f"      {arm:9s} cut: no archives {x['none']['cut_pct']}% {x['none']['ci95']} | "
                   f"+JPEG {x['jpeg']['cut_pct']}% {x['jpeg']['ci95']} | "
                   f"+video {x['video']['cut_pct']}% {x['video']['ci95']}")
+        c = v.get("video_coalesced")
+        if c:
+            print(f"      coalesced, {c['clips']} clips with onset times: archived "
+                  f"{c['archive_s_coalesced']} s vs {c['archive_s_per_onset_charge']} s per-onset "
+                  f"(-{c['archived_time_saving_pct']}%)")
+            for arm, x in c["arms"].items():
+                print(f"      {arm:9s} cut +video per onset {x['per_onset']['cut_pct']}% "
+                      f"{x['per_onset']['ci95']} | coalesced {x['coalesced']['cut_pct']}% "
+                      f"{x['coalesced']['ci95']}")
 
 
 if __name__ == "__main__":

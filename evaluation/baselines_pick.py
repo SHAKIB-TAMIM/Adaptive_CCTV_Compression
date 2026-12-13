@@ -9,8 +9,13 @@ whose ROI BD-rate vs A0-uniform is valid on all 8 DEV scenes, take the
 lowest mean ROI BD-rate. If no arm is valid on all 8, take the most valid
 scenes, then the lowest mean. C-center runs on TEST at C-zone's offsets.
 
+The smart-codec emulation (experiments/smartcodec_20261208) uses the same
+rule for its family: --families M-motion --fixed "<TEST arms carried over>".
+
 Usage:
   python3 evaluation/baselines_pick.py --out experiments/baselines_20261207
+  python3 evaluation/baselines_pick.py --out experiments/smartcodec_20261208 \
+      --families M-motion --fixed "A0-uniform;S1-longgop;..."
 """
 
 import argparse
@@ -35,16 +40,22 @@ def pick(summary, family):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", required=True)
+    p.add_argument("--families", default=",".join(FAMILIES))
+    p.add_argument("--fixed", default=";".join(FIXED_TEST),
+                   help="';'-separated TEST arms run alongside the chosen ones")
     a = p.parse_args()
+    families = a.families.split(",")
     out = Path(a.out)
     summary = json.loads((out / "summary_dev.json").read_text())
-    chosen = {f: pick(summary, f) for f in FAMILIES}
-    c_zone = chosen["C-zone"][0]
-    arms = FIXED_TEST + [chosen["B-det"][0], c_zone, c_zone.replace("C-zone", "C-center")]
+    chosen = {f: pick(summary, f) for f in families}
+    arms = a.fixed.split(";") + [chosen[f][0] for f in families]
+    if "C-zone" in chosen:
+        arms.append(chosen["C-zone"][0].replace("C-zone", "C-center"))
     (out / "chosen.json").write_text(json.dumps(
         {"rule": "lowest mean DEV ROI BD-rate vs A0 among arms valid on the most (ideally all 8) "
                  "scenes; C-center uses C-zone's offsets",
          "chosen": {f: {"arm": c[0], **c[1]} for f, c in chosen.items()},
+         "families": families,
          "test_arms": arms}, indent=1))
     print(";".join(arms))
 

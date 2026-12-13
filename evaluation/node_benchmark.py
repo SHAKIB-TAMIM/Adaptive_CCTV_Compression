@@ -18,10 +18,13 @@ clips, with the server, clock and camera stubbed, and measures:
 
 Measure on an idle machine: background jobs distort every number here.
 
+Stages also include the rate optimiser (compute_allocation) and frame decode,
+which the first version (C61) left in the unaccounted remainder.
+
 Usage:
   python3 evaluation/node_benchmark.py --out experiments/node_bench_<date> \
       --clip data/thesis_clips/crowd.mp4 --cameras 1,2,4 --duration 60 [--unpaced] \
-      [--risk-model risk_model_learned.json]
+      [--risk-model risk_model_learned.json] [--detector yolo-onnx] [--preview-every 3]
 """
 
 import argparse
@@ -81,7 +84,7 @@ class StageTimer:
         return inner
 
 
-def run(cm, clip, n_cams, duration, unpaced, settings, det):
+def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
     real_cv2 = cm.cv2
     stop_at = [None]
     threads = []
@@ -96,6 +99,16 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det):
             return self.cap.isOpened()
 
         def read(self):
+            t0 = time.perf_counter()
+            try:
+                return self._read()
+            finally:
+                dt = time.perf_counter() - t0
+                with timer.lock:
+                    timer.t["decode"] = timer.t.get("decode", 0.0) + dt
+                    timer.n["decode"] = timer.n.get("decode", 0) + 1
+
+        def _read(self):
             if stop_at[0] is not None and time.time() >= stop_at[0]:
                 for t in threads:
                     t.running = False
@@ -124,7 +137,9 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det):
     timer = StageTimer()
     saved = dict(cv2=cm.cv2, datetime=cm.datetime, EVENT_DIR=cm.EVENT_DIR, post=cm.requests.post,
                  jpeg=cm.jpeg_encode_b64, recon=cm.reconstruct_background_with_rois,
-                 merge=cm.merge_rois, sleep=cm.time.sleep)
+                 merge=cm.merge_rois, sleep=cm.time.sleep,
+                 alloc=cm.AdaptiveRateAllocator.compute_allocation,
+                 preview_n=cm.control.get("PREVIEW_EVERY_N", 1))
     tmp = tempfile.mkdtemp(prefix="node_bench_")
     cm.cv2, cm.EVENT_DIR = CV2Proxy(), tmp
     cm.datetime = types.SimpleNamespace(datetime=PinnedDT)
@@ -132,6 +147,8 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det):
     cm.jpeg_encode_b64 = timer.wrap("preview_jpeg", saved["jpeg"])
     cm.reconstruct_background_with_rois = timer.wrap("compose", saved["recon"])
     cm.merge_rois = timer.wrap("roi_merge", saved["merge"])
+    cm.AdaptiveRateAllocator.compute_allocation = timer.wrap("optimizer", saved["alloc"])
+    cm.control["PREVIEW_EVERY_N"] = preview_every
     if unpaced:
         cm.time = types.SimpleNamespace(**{k: getattr(time, k) for k in ("time", "perf_counter", "monotonic")},
                                         sleep=lambda s: None)
@@ -164,13 +181,18 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det):
                                                                saved["EVENT_DIR"], saved["post"])
         cm.jpeg_encode_b64, cm.reconstruct_background_with_rois = saved["jpeg"], saved["recon"]
         cm.merge_rois = saved["merge"]
+        cm.AdaptiveRateAllocator.compute_allocation = saved["alloc"]
+        cm.control["PREVIEW_EVERY_N"] = saved["preview_n"]
         cm.time = time
     total = sum(frames)
+    stages = sum(timer.t.values()) / max(total, 1)
     res = {"cameras": n_cams, "unpaced": unpaced, "wall_s": round(wall, 1),
+           "detector": getattr(det, "name", type(det).__name__), "preview_every_n": preview_every,
            "frames": frames, "fps_per_camera": [round(f / wall, 2) for f in frames],
            "cpu_pct_of_one_core": round(cpu, 1), "cpu_s_per_frame": round(cpu / 100 * wall / max(total, 1), 4),
            "rss_peak_mb": round(rss / 2 ** 20, 1),
            "stage_ms_per_frame": {k: round(1e3 * v / max(total, 1), 2) for k, v in sorted(timer.t.items())},
+           "unaccounted_ms_per_frame": round(1e3 * (n_cams * wall / max(total, 1) - stages), 2),
            "energy_j_per_frame": round((e1 - e0) / 1e6 / max(total, 1), 4)
            if e0 is not None and e1 is not None and e1 >= e0 else "unavailable (RAPL not readable)",
            "risk_model": threads[0].risk_model.name if threads else None}
@@ -185,18 +207,22 @@ def main():
     p.add_argument("--duration", type=float, default=60)
     p.add_argument("--unpaced", action="store_true")
     p.add_argument("--risk-model", default=None)
+    p.add_argument("--detector", choices=["yolo", "yolo-onnx"], default="yolo",
+                   help="yolo: PyTorch (as evaluated); yolo-onnx: ONNX Runtime")
+    p.add_argument("--preview-every", type=int, default=1,
+                   help="dashboard preview on every N-th analysed frame (node default 1)")
     a = p.parse_args()
     cm = load_cm()
     from detector import Detector
     from risk_model import load_settings
-    det = Detector(model_type="yolo", model_path=str(ROOT / "models" / "yolov8n.pt"))
+    det = Detector(model_type=a.detector, model_path=str(ROOT / "models" / "yolov8n.pt"))
     det.detect(np.zeros((480, 640, 3), np.uint8), conf=0.3)     # model warm-up, not timed
     settings = load_settings(a.risk_model)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     results = []
     for n in [int(x) for x in a.cameras.split(",")]:
-        r = run(cm, Path(a.clip), n, a.duration, a.unpaced, settings, det)
+        r = run(cm, Path(a.clip), n, a.duration, a.unpaced, settings, det, max(1, a.preview_every))
         r["clip"] = a.clip
         results.append(r)
         print(json.dumps(r), flush=True)

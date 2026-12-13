@@ -8,8 +8,9 @@ Manages N concurrent camera capture threads, each with its own:
     (risk_model.RiskModel; original model, or a calibrated one with
     --risk-model), plus the camera's audio risk (YAMNet)
   - FFmpeg H.265 encoder (unique UDP port), decimated per state (W3)
-  - Time-based pre-event buffer and one video archive per CRITICAL event
-    (event_archive.EventArchive, hash-chained)
+  - Time-based pre-event buffer and video archives of CRITICAL events,
+    coalesced when windows overlap (event_archive.EvidenceRecorder,
+    hash-chained)
 
 Per camera, the analysis (scene change, CLAHE + detection every 3rd frame,
 ROI merge/TTL, motion fallback), risk model, event evidence and stored-
@@ -42,7 +43,7 @@ import json
 import re
 import threading
 from detector import Detector
-from event_archive import EventArchive
+from event_archive import EvidenceRecorder
 from risk_model import RiskModel, load_settings
 from temporal_policy import (STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
                              StateFrameDecimator, TimeWindowBuffer,
@@ -129,6 +130,7 @@ control = {
     "MASK_FACES": False,
     "CODEC": "libx265",
     "BITRATE": 2000,
+    "PREVIEW_EVERY_N": 1,
 }
 
 # ── Risk / Event constants ──
@@ -294,10 +296,8 @@ class CameraThread(threading.Thread):
         # cap = 2x nominal as a memory guard
         self.pre_event_buffer = TimeWindowBuffer(PRE_EVENT_SECONDS,
                                                  max_frames=2 * PRE_EVENT_SECONDS * self.target_fps)
-        # open post-event windows: event_id -> {"until": t, "arc": EventArchive};
-        # several can be open, so a re-trigger never truncates an earlier event
-        self.post_windows = {}
-        self.archives = []        # EventArchive objects whose encode may still run
+        # one archive open at a time; a re-trigger extends it, never truncates
+        self.evidence = None      # EvidenceRecorder (coalesced event archives), set in run()
         self._event_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(self.camera_id))
         self.prev_frame_gray = None
         self.temporal_rois = []
@@ -367,6 +367,9 @@ class CameraThread(threading.Thread):
             resolution=(w, h),
         )
         os.makedirs(EVENT_DIR, exist_ok=True)
+        self.evidence = EvidenceRecorder(EVENT_DIR, self.camera_id, PRE_EVENT_SECONDS,
+                                         POST_EVENT_SECONDS, self.target_fps,
+                                         encoder=control.get('ARCHIVE_ENCODER'))
 
         try:
             while self.running:
@@ -486,31 +489,26 @@ class CameraThread(threading.Thread):
                 if audio:
                     frame_meta["audio_risk"] = round(float(self.audio_risk), 4)
 
-                # Critical event trigger: archive the pre-event buffer + post window
-                # as one background video (event_archive), notify the server
+                # Critical event trigger: the onset's pre-event buffer and post
+                # window go to the open evidence archive or a new one (coalesced,
+                # event_archive.EvidenceRecorder); notify the server
                 if prev_state != STATE_CRITICAL and self.surveillance_state == STATE_CRITICAL:
                     event_id = f"event_{int(time.time() * 1000)}_{self._event_tag}"
                     print(f"[{self.camera_id}] CRITICAL: {event_id} risk={risk:.3f}"
                           + ("" if self.risk_model.name == "original"
                              else f" {self.risk_model.name} score={self.risk_model.score:.3f}"))
-                    self.archives = [x for x in self.archives if not x.done]
-                    arc = EventArchive(
-                        os.path.join(EVENT_DIR, event_id),
+                    archive_id = self.evidence.onset(
                         {"event_id": event_id, "camera_id": self.camera_id,
                          "onset_frame_id": self.frame_id, "onset_t": now_t, "risk": round(risk, 4),
-                         "hour": hour_now, "pre_seconds": PRE_EVENT_SECONDS,
-                         "post_seconds": POST_EVENT_SECONDS, "risk_model": self.risk_model.name,
+                         "hour": hour_now, "risk_model": self.risk_model.name,
                          **({} if self.risk_model.name == "original"
                             else {"score": round(self.risk_model.score, 4)}),
                          **({"audio_risk": round(float(self.audio_risk), 4)} if audio else {})},
-                        fps=self.target_fps, size=(w, h), encoder=control.get('ARCHIVE_ENCODER'))
-                    self.archives.append(arc)
-                    for buf_entry in self.pre_event_buffer:
-                        arc.add(buf_entry["frame"],
-                                {k: v for k, v in buf_entry.items() if k != "frame"}, "pre")
+                        self.pre_event_buffer, (w, h), now_t)
                     post_event(self.server_url, {
                         "camera_id": self.camera_id,
                         "event_id": event_id,
+                        "archive_id": archive_id,
                         "risk": round(risk, 4),
                         "state": STATE_CRITICAL,
                         "frame_id": self.frame_id,
@@ -518,17 +516,9 @@ class CameraThread(threading.Thread):
                         "num_rois": len(rois),
                         "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois]
                     })
-                    self.post_windows[event_id] = {"until": now_t + POST_EVENT_SECONDS, "arc": arc}
 
-                # Post-event frames (time-based, every analysed frame) go to each open archive
-                for ev_open in list(self.post_windows):
-                    pw = self.post_windows[ev_open]
-                    pw["arc"].add(frame_keep, frame_meta, "post")
-                    if now_t >= pw["until"]:
-                        del self.post_windows[ev_open]
-                        pw["arc"].close()
-                        print(f"[{self.camera_id}] Post-event window complete: {ev_open} "
-                              f"(encoding in background)")
+                # Post-event frames (time-based, every analysed frame) go to the open archive
+                self.evidence.frame(frame_keep, frame_meta, now_t)
 
                 # Compress and encode
                 if self.use_optimizer:
@@ -562,44 +552,46 @@ class CameraThread(threading.Thread):
                 # bounded by PRE_EVENT_SECONDS
                 self.pre_event_buffer.append(now_t, {"frame": frame_keep, **frame_meta})
 
-                # Dashboard preview
-                vis_frame = recon_frame.copy()
-                for r in rois:
-                    x1, y1, x2, y2 = r["bbox"]
-                    color = (0, 0, 255) if r.get("priority") == "high" else (0, 255, 0)
-                    cv2.rectangle(vis_frame, (x1, y1), (x2, y2), color, 2)
-                    cv2.putText(vis_frame, r.get("priority", "ROI"), (x1, y1 - 5),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                # Dashboard preview, on every PREVIEW_EVERY_N-th analysed frame
+                # (default 1: every frame; dashboard only, never stored)
+                if self.frame_id % max(1, int(control.get('PREVIEW_EVERY_N', 1))) == 0:
+                    vis_frame = recon_frame.copy()
+                    for r in rois:
+                        x1, y1, x2, y2 = r["bbox"]
+                        color = (0, 0, 255) if r.get("priority") == "high" else (0, 255, 0)
+                        cv2.rectangle(vis_frame, (x1, y1), (x2, y2), color, 2)
+                        cv2.putText(vis_frame, r.get("priority", "ROI"), (x1, y1 - 5),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
-                badge_color = {STATE_NORMAL: (0, 180, 0), STATE_ALERT: (0, 165, 255), STATE_CRITICAL: (0, 0, 220)}
-                cv2.rectangle(vis_frame, (8, 8), (180, 34), badge_color[self.surveillance_state], -1)
-                cv2.putText(vis_frame, f"{self.surveillance_state.upper()} risk={risk:.2f}",
-                            (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+                    badge_color = {STATE_NORMAL: (0, 180, 0), STATE_ALERT: (0, 165, 255), STATE_CRITICAL: (0, 0, 220)}
+                    cv2.rectangle(vis_frame, (8, 8), (180, 34), badge_color[self.surveillance_state], -1)
+                    cv2.putText(vis_frame, f"{self.surveillance_state.upper()} risk={risk:.2f}",
+                                (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-                prev_w = max(w * 3 // 4, 640)
-                prev_h = max(h * 3 // 4, 480)
-                vis_b64 = jpeg_encode_b64(cv2.resize(vis_frame, (prev_w, prev_h)), quality=82)
+                    prev_w = max(w * 3 // 4, 640)
+                    prev_h = max(h * 3 // 4, 480)
+                    vis_b64 = jpeg_encode_b64(cv2.resize(vis_frame, (prev_w, prev_h)), quality=82)
 
-                msg = {
-                    "camera_id": self.camera_id,
-                    "frame_id": self.frame_id,
-                    "timestamp": time.time(),
-                    "frame_mean": round(float(frame_mean), 1),
-                    "orig_w": w,
-                    "orig_h": h,
-                    "vis_frame": vis_b64,
-                    "rois": [{"bbox": r["bbox"], "priority": r.get("priority"),
-                              "track_id": r.get("track_id"), "reid_conf": r.get("reid_conf")} for r in rois],
-                    "risk": round(risk, 4),
-                    "state": self.surveillance_state,
-                    "gop_size": self.encoder.current_gop,
-                    "res_w": self.encoder.current_w,
-                    "res_h": self.encoder.current_h,
-                }
-                try:
-                    sio.emit('frame', msg, namespace=NAMESPACE)
-                except Exception:
-                    pass
+                    msg = {
+                        "camera_id": self.camera_id,
+                        "frame_id": self.frame_id,
+                        "timestamp": time.time(),
+                        "frame_mean": round(float(frame_mean), 1),
+                        "orig_w": w,
+                        "orig_h": h,
+                        "vis_frame": vis_b64,
+                        "rois": [{"bbox": r["bbox"], "priority": r.get("priority"),
+                                  "track_id": r.get("track_id"), "reid_conf": r.get("reid_conf")} for r in rois],
+                        "risk": round(risk, 4),
+                        "state": self.surveillance_state,
+                        "gop_size": self.encoder.current_gop,
+                        "res_w": self.encoder.current_w,
+                        "res_h": self.encoder.current_h,
+                    }
+                    try:
+                        sio.emit('frame', msg, namespace=NAMESPACE)
+                    except Exception:
+                        pass
 
                 # Post heatmap data periodically (every 5 frames for smoother heatmap)
                 if self.frame_id % 5 == 0:
@@ -629,13 +621,11 @@ class CameraThread(threading.Thread):
         finally:
             cap.release()
             self.encoder.stop()
-            # Evidence first: close open post windows (marked truncated) and
+            # Evidence first: close the open archive (marked truncated) and
             # let every event archive finish encoding.
-            for pw in self.post_windows.values():
-                pw["arc"].close(truncated=True)
-            self.post_windows = {}
-            for arc in self.archives:
-                if not arc.join(timeout=300):
+            if self.evidence is not None:
+                self.evidence.close(truncated=True)
+                for arc in self.evidence.join(timeout=300):
                     print(f"[{self.camera_id}] event archive {arc.dir}: encode still running at shutdown")
 
     def request_audio_scan(self, spatial_x, spatial_y):
@@ -674,9 +664,9 @@ def reconstruct_background_with_rois(frame, rois, bg_scale, apply_blur, ethical_
     h, w = frame.shape[:2]
     if ethical_mode and len(rois) == 0:
         return np.zeros_like(frame)
-    recon = frame.copy()
+    # Same output as before; the full-frame copy is made only where it is kept
     if apply_blur and not mask_faces:
-        recon = cv2.GaussianBlur(recon, (99, 99), 30)
+        recon = cv2.GaussianBlur(frame, (99, 99), 30)
     elif not mask_faces:
         bg_w = max(1, int(w * float(bg_scale)))
         bg_h = max(1, int(h * float(bg_scale)))
@@ -684,7 +674,9 @@ def reconstruct_background_with_rois(frame, rois, bg_scale, apply_blur, ethical_
             bg_small = cv2.resize(frame, (bg_w, bg_h), interpolation=cv2.INTER_AREA)
             recon = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
         except Exception:
-            pass
+            recon = frame.copy()
+    else:
+        recon = frame.copy()
     for roi_dict in rois:
         r = roi_dict["bbox"]
         priority = roi_dict.get("priority", "medium")
@@ -892,7 +884,14 @@ def main():
                         help="calibrated risk-model settings (risk_model_<name>.json from "
                              "evaluation/risk_calibration.py) for every camera; a camera's "
                              "'risk_model' entry in the config overrides it; default: original")
+    parser.add_argument("--detector", choices=["yolo", "yolo-onnx"], default="yolo",
+                        help="detector backend: yolo (PyTorch, as evaluated) or yolo-onnx "
+                             "(ONNX Runtime, same detections, ~2x faster on CPU; "
+                             "evaluation/test_onnx_detector.py)")
+    parser.add_argument("--preview-every", type=int, default=1,
+                        help="send the dashboard preview on every N-th analysed frame (default 1)")
     args = parser.parse_args()
+    control['PREVIEW_EVERY_N'] = max(1, args.preview_every)
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
@@ -956,7 +955,7 @@ def main():
             time.sleep(3)
 
     print(f"Loading YOLO detector...")
-    detector = Detector(model_type='yolo', model_path='../models/yolov8n.pt')
+    detector = Detector(model_type=args.detector, model_path='../models/yolov8n.pt')
 
     print(f"Initializing cross-camera re-ID tracker...")
     reid_tracker = ReidTracker(similarity_threshold=0.55)
