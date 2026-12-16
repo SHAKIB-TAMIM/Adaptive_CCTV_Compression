@@ -4,7 +4,8 @@ G1 (tasks 5.6 subset + 2.16): calibrate the NORMAL-state native-ROI offsets
 on >=5 static scenes, with a held-out test segment per scene, and evaluate
 the RateAllocator-driven offsets as their own method.
 
-Scenes (all classified static by scene_adaptivity; all contain objects):
+Scenes (all classified static by scene_adaptivity, but day_person and night are
+filmed by moving cameras, found 2026-12-16: claims C93 / C94; all contain objects):
   CDnet highway / pedestrians / streetCornerAtNight, UCF-Crime Fighting002 /
   Normal_015 / Normal_050, thesis day_person / night (portrait 4K -> 720 px
   wide). Each scene is split into a DEV segment (calibration) and a disjoint
