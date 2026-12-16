@@ -10,6 +10,21 @@ Written 2026-12-07 from `TASK.md`: 35 unfinished tasks, 13 in progress and 22 no
 
 **Status 2026-12-13 15:00:** the six new scenes are finished and written up. The coverage rule's pre-registered test passed (C85), and the earlier ROI findings hold on the new scenes and pooled over 14 (C86). The fixed zone (C-zone) is nearly as good as per-frame regions on the new scenes alone. Still running: the gym (G299) with the calibrated rule (12/44 clips at 08:35); its write-up and the archive-cost rerun follow when `[g2cal] done` appears.
 
+**Status 2026-12-16 16:15:** the gym run had stopped at 31/44 clips (network outage); its 13 missing clips are being fetched now, then the gym's reads run by themselves. Meanwhile: detection-loss wording corrected (C87), G1's explanation refined on 14 scenes (C88), ROI figure redrawn, abstract at 249 words. Left after the gym: its write-up, then your part (supervisor review 6.9, venue template and submission 6.10).
+
+**Status 2026-12-16 19:52:** the gym is finished (44/44 clips) and written up: 61.8 % less storage than uniform recording with the event archives (C89), so G2 is final, not met. The reason is now measured (C91): critical events, not people in view. No experiment is running or planned. Left: your part (supervisor review 6.9; venue template and submission 6.10) and the release package at submission (6.7, from a fresh repository). When you are sure nothing has to be re-run, remove the `@reboot` line with `crontab -e`.
+
+**Status 2026-12-17 01:40:** the consistency audit (6.8) is finished. Its last finding: the speed table had timed the prototype's network stream, not the recorder that the paper describes. The node was corrected and timed again (C96–C97): real time (15 fps) at 360×240 and in quiet 720p scenes, 13 fps in busy 720p scenes, 8.5–13.5 fps at 1080p, 5.4 fps at 1080p while the state stays CRITICAL. The abstract, the conclusion and the thesis say so. No experiment is running or planned; the `@reboot` line can go (`crontab -e`).
+
+**Only you can settle, before submission:**
+
+1. **Origin and licence of the thesis clips** (`data/thesis_clips`). One file carries a Vimeo tag and one shows recognisable faces, while thesis chapters 5 and 8 say the clips were recorded or compiled by the team. If they are downloads, those sentences need correcting and the paper has to name the sources.
+2. Supervisor review (6.9).
+3. Venue template and submission (6.10); the template download needs your OK.
+4. Is the GitHub repository public? Older commits still contain camera footage, so the public release needs a fresh repository (6.7).
+5. Optional: the energy of the recording node (C77 is for the earlier version). Unplug the charger and run `bash experiments/ops/energy_recording_node.sh`, about 11 minutes; then I write it up.
+6. A backup: the manuscript (`paper/`) and all evidence (`experiments/`) are git-ignored and exist only on this laptop.
+
 **2026-12-11 00:13:** the machine was off from 08:03 to 23:08 on 12-10, which stopped every job. Restarted with `bash experiments/ops/resume_jobs.sh` plus the night queue: UCF features 63/68 done (5 left), 4.1 on its last 2 of 8 scenes, G299 waits for UCF again, the night queue waits for UCF, then runs the calibration chain.
 
 Closed tonight: 3.8 codec matrix, 4.2, 4.3 (C69); 4.13 smart-codec emulation (C70, 02:49 run end, written up).
@@ -49,8 +64,8 @@ Since 17:21: baselines B/C finished (TEST 336 rows, detection loss, pooled-AP CI
 
 | Task | State now | Next action | Owner, when | Done when |
 |---|---|---|---|---|
-| 2.14 multi-hour recordings | G423 final (C58); G299 paused at 25/44 | resumes by itself after UCF; your call: finish G299 with the old rule or skip to the calibrated re-run | automatic, then you | G299 44/44 or skipped by decision |
-| G2 storage gate | **not met** (2026-12-13): the pre-registered 24 h test (ADOC) costs 54.3 % more than uniform recording with archives (C81); shipped rule fails on daytime footage (C46, C58); calibrated rule meets 70 % on the corridor's point estimate (C78, CI lower bound 65.7 %) | gym (G299) re-run with the calibrated rule still running (`experiments/meva_longrun_cal_20261211`) | automatic → me | gym figure written up; final verdict stays 'not met' (the 24 h test is ADOC) |
+| 2.14 multi-hour recordings | **done 2026-12-16**: corridor (C58, C78), gym (C89, hand-set rule on 25 of 44 clips by decision, C92), ADOC walkway 24 h (C81) | — | — | — |
+| G2 storage gate | **not met, final 2026-12-16**: the pre-registered 24 h test (ADOC) costs 54.3 % more than uniform recording with archives (C81); calibrated rule: corridor 79.5 % less (C78, CI lower bound 65.7 %), gym 61.8 % less (C89); shipped rule fails on daytime footage (C46, C58, C92) | — | — | — |
 | 3.4 sequence manifest | **done 2026-12-13**: `docs/sequences.csv` (31 rows) adds the six new scenes' DEV / TEST segments, the four ADOC parts (checksums only, per the licence) and the new-scene MEVA source list | — | — | every evaluated sequence listed with checksum |
 | 3.5 risk calibration | done (C73) | — | — | `risk_model_learned.json` (τ 0.718, d 1, T_h 2 s); the re-thresholded hand-set score never met the budget |
 | 3.6 baseline B | TEST done | write-up: BD vs A0 / S1, cut, detection loss, paired vs S3 | me, now | `[x]` + C59 |
@@ -105,7 +120,7 @@ Since 17:21: baselines B/C finished (TEST 336 rows, detection loss, pooled-AP CI
 | 3.1 / 3.2 | CDnet / VIRAT downloads | after 3.5 + MEVA, network |
 | 3.3 / 6.9 | your recordings; supervisor review | you |
 | 4.5 | done 2026-12-12 from the battery gauge (C77) | — |
-| 3.4 / 6.2 / 6.7 | manifest done for the current set; verify 11 bib entries; release tag at submission | me, at submission |
+| 3.4 / 6.2 / 6.7 | manifest done for the current set; verify 11 bib entries; release tag at submission, from a fresh repository because this one's old commits hold camera footage | me, at submission |
 
 ## Wave 0: running now (automatic)
 
