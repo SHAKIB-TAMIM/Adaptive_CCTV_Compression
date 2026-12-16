@@ -24,6 +24,11 @@ build/
 /experiments/
 /outputs/
 
+# Camera footage and event records written by the running system.
+# Keep these out of git: they show real people and places.
+/server/recordings/
+/server/events/
+
 # Paper drafts
 /paper/
 

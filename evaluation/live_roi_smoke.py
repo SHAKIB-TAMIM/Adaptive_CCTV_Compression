@@ -8,7 +8,7 @@ on a video file, then verify what the ROI recorder wrote.
 Isolation (nothing outside --out is written):
   * a local python-socketio stub server stands in for server/server.js
     (HTTP posts from the node get 404s, which the node ignores);
-  * EVENT_DIR (normally server/events, tracked in git) -> <out>/events;
+  * EVENT_DIR (normally server/events) -> <out>/events;
   * cwd -> <out>; detector weights by absolute path; UDP preview to an
     unused local port (fire-and-forget);
   * the node's clock is pinned to 14:00 so the after-hours risk bonus
