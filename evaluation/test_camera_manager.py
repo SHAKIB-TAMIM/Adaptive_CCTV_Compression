@@ -11,7 +11,12 @@ through risk_model, temporal_policy and event_archive. Checked here:
     one server post, and no JPEG;
   - the audio term reproduces camera_manager's former risk formula;
   - the streamed-video encoder follows the W3 per-state policy;
-  - an audio PTZ trigger turns the camera instead of raising.
+  - an audio PTZ trigger turns the camera instead of raising;
+  - the detector gets dark frames enhanced exactly as in the evaluation, and
+    no other frame is enhanced;
+  - the ROI recorder (--record-dir) gets the original pixels of every stored
+    frame, the same with and without the UDP stream (--no-stream), and the
+    masked frame in a privacy mode; --no-stream starts no encoder.
 
 Run: python3 evaluation/test_camera_manager.py      (pytest also works)
      CAMERA_MANAGER_FAST=1 ... skips the video test (YOLO, ~2 x 20 s clip)
@@ -273,6 +278,145 @@ def test_camera_thread_matches_evaluated_node_on_video():
             for a in arcs:
                 e = json.loads((ev / a["event"] / "event.json").read_text())
                 assert e["camera_id"] == "camtest" and "_camtest" in a["event"]
+
+
+def test_detector_gets_enhanced_dark_frames():
+    import cv2
+    import risk_features as rf
+    cm = _cm()
+    rng = np.random.default_rng(5)
+    tex = cv2.GaussianBlur((rng.random((240, 320, 3)) * 255).astype(np.uint8), (0, 0), 2)
+
+    class Spy:
+        def __init__(self):
+            self.seen = []
+
+        def detect(self, frame, conf=0.25):
+            self.seen.append((conf, frame.copy()))
+            return []
+
+    node, ref, enhanced, real = Spy(), Spy(), [], cm.low_light_enhance
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = Path(tmp) / "in.mp4"
+        wr = cv2.VideoWriter(str(inp), cv2.VideoWriter_fourcc(*"mp4v"), 15, (320, 240))
+        for i in range(31):                             # bright, dark, very dark
+            wr.write(cv2.convertScaleAbs(tex, alpha=(1.0, 0.45, 0.2)[i // 10 % 3]))
+        wr.release()
+        cm.low_light_enhance = lambda f, m: (enhanced.append(m), real(f, m))[1]
+        try:
+            _run_camera_thread(cm, inp, node, None, Path(tmp) / "ev")
+        finally:
+            cm.low_light_enhance = real
+        cap, j = cv2.VideoCapture(str(inp)), 0
+        cap.read()                                      # the node's first frame only sets the size
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            j += 1
+            if j % 3 == 0:                              # the evaluation's detector call
+                rf.live_detect(ref, f, cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))
+    assert len(node.seen) == len(ref.seen) == 10
+    assert all(a == b and np.array_equal(x, y) for (a, x), (b, y) in zip(node.seen, ref.seen))
+    dark = sum(conf == 0.20 for conf, _ in ref.seen)
+    assert 0 < len(enhanced) == dark < 10 and min(enhanced) < 40 < max(enhanced) < 80
+    print(f"      {j} frames, {len(node.seen)} detected, {dark} of them dark and enhanced")
+
+
+def test_recorder_gets_original_pixels():
+    import cv2
+    import roi_recorder
+    cm = _cm()
+    # three people, so that the original rule reaches CRITICAL (stored at full size)
+    size, box = (960, 540), (400, 200, 520, 440)
+    boxes = [box, (40, 200, 160, 440), (760, 200, 880, 440)]
+    rng = np.random.default_rng(3)
+    bg = cv2.GaussianBlur((rng.random((size[1], size[0], 3)) * 255).astype(np.uint8), (0, 0), 1.2)
+
+    class FakeDet:
+        def detect(self, *a, **k):
+            return [{"bbox": list(b), "conf": 0.9, "confidence": 0.9, "label": "person",
+                     "class": "person", "class_name": "person", "cls": 0, "priority": "high"}
+                    for b in boxes]
+
+    Orig, pushes = roi_recorder.RoiSegmentRecorder, []
+
+    class Tee(Orig):
+        def push(self, frame, rois):
+            pushes.append((self.state, (self.w, self.h), frame.copy(), [dict(r) for r in rois]))
+            super().push(frame, rois)
+
+    old = {k: cm.control.get(k) for k in ("RECORD_DIR", "STREAM", "MASK_FACES")}
+    starts, popen = [], cm.subprocess.Popen
+
+    def counting_popen(cmd, *a, **k):
+        if any(str(c).startswith("udp://") for c in cmd):
+            starts.append(cmd)
+        return popen(cmd, *a, **k)
+
+    runs = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = Path(tmp) / "in.mp4"
+        wr = cv2.VideoWriter(str(inp), cv2.VideoWriter_fourcc(*"mp4v"), 15, size)
+        for i in range(46):
+            f = bg.copy()
+            cv2.circle(f, (40 + 12 * i, 300), 25, (30, 60, 220), -1)
+            wr.write(f)
+        wr.release()
+        cap, originals = cv2.VideoCapture(str(inp)), []
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            originals.append(f)
+        roi_recorder.RoiSegmentRecorder = Tee
+        cm.subprocess = types.SimpleNamespace(**{**vars(subprocess), "Popen": counting_popen})
+        try:
+            for name, stream, mask in (("stream", True, False), ("record only", False, False),
+                                       ("record only, faces masked", False, True)):
+                pushes.clear()
+                starts.clear()
+                cm.control.update(RECORD_DIR=str(Path(tmp) / name), STREAM=stream, MASK_FACES=mask)
+                states, _, _, _ = _run_camera_thread(cm, inp, FakeDet(), None, Path(tmp) / f"ev {name}")
+                segs = [json.loads(x) for x in
+                        (Path(tmp) / name / "camtest" / "segments.jsonl").read_text().splitlines()]
+                runs[name] = (states, list(pushes), len(starts), segs)
+        finally:
+            roi_recorder.RoiSegmentRecorder = Orig
+            cm.subprocess = subprocess
+            cm.control.update({k: v for k, v in old.items() if v is not None})
+            for k, v in old.items():
+                if v is None:
+                    cm.control.pop(k, None)
+
+    def matches(push, j):
+        (w, h), f = push[1], originals[j]
+        want = f if (w, h) == size else cv2.resize(f, (w, h), interpolation=cv2.INTER_AREA)
+        return np.array_equal(push[2], want)
+
+    (st_a, a, n_a, seg_a), (st_b, b, n_b, seg_b) = runs["stream"], runs["record only"]
+    assert st_a == st_b and len(st_a) == len(originals) - 1
+    assert len(a) == len(b) >= 5 and n_a >= 1 and n_b == 0
+    assert "critical" in st_a and len({p[1] for p in a}) >= 2       # stored at several sizes
+    j = 0
+    for pa, pb in zip(a, b):
+        assert pa[:2] == pb[:2] and pa[3] == pb[3] and np.array_equal(pa[2], pb[2])
+        while j < len(originals) and not matches(pa, j):
+            j += 1
+        assert j < len(originals), "recorded frame is not an original frame"
+    assert sum(s["frames"] for s in seg_a) == sum(s["frames"] for s in seg_b) == len(a)
+    assert [s["sha256"] for s in seg_a] == [s["sha256"] for s in seg_b]
+    # privacy mode: the person is blurred in what is recorded, the rest is not touched
+    masked = [p for p in runs["record only, faces masked"][1] if p[3] and p[1] == size]
+    assert masked, "no full-size frame with a person"
+    x1, y1, x2, y2 = box
+    for p in masked:
+        d = [np.abs(p[2].astype(int) - f.astype(int)) for f in originals]
+        best = min(d, key=lambda e: e[:, : x1 - 40].mean())
+        assert best[y1 + 20:y2 - 20, x1 + 20:x2 - 20].mean() > 5
+        assert best[:y1 - 20].max() == 0
+    print(f"      {len(a)} stored frames of {len(st_a)}, states {sorted(set(st_a))}, "
+          f"segments identical with and without the stream: {len(seg_a)}")
 
 
 def main():

@@ -42,11 +42,11 @@ import collections
 import json
 import re
 import threading
-from detector import Detector
+from detector import LOW_LIGHT_MEAN, Detector, low_light_enhance
 from event_archive import EvidenceRecorder
 from risk_model import RiskModel, load_settings
 from temporal_policy import (STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
-                             StateFrameDecimator, TimeWindowBuffer,
+                             LoopPacer, StateFrameDecimator, TimeWindowBuffer,
                              state_gop, state_output_fps, state_size)
 from reid_tracker import ReidTracker
 from ptz_controller import PtzController
@@ -131,6 +131,8 @@ control = {
     "CODEC": "libx265",
     "BITRATE": 2000,
     "PREVIEW_EVERY_N": 1,
+    "STREAM": True,          # False (--no-stream): record only; no UDP stream, rate allocator
+                             # or composed frame (the prototype's pixel-domain path)
 }
 
 # ── Risk / Event constants ──
@@ -159,6 +161,7 @@ class CodecEncoder:
         self.camera_id = camera_id
         self.udp_port = udp_port
         self.process = None
+        self.enabled = True        # False: keep the state's size / fps / GOP, start no encoder
         self.current_state = None
         self.src_size = None
         self.current_w = 0
@@ -183,7 +186,7 @@ class CodecEncoder:
                 gop_size = fps * 2
             self.current_gop = gop_size
 
-            if codec in ('vvc_test', 'neural_test'):
+            if not self.enabled or codec in ('vvc_test', 'neural_test'):
                 return
 
             preset = 'fast' if codec in ['libx265', 'libx264', 'libsvtav1'] else 'p1'
@@ -298,13 +301,13 @@ class CameraThread(threading.Thread):
                                                  max_frames=2 * PRE_EVENT_SECONDS * self.target_fps)
         # one archive open at a time; a re-trigger extends it, never truncates
         self.evidence = None      # EvidenceRecorder (coalesced event archives), set in run()
+        self.recorder = None      # RoiSegmentRecorder (--record-dir), set in run()
         self._event_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(self.camera_id))
         self.prev_frame_gray = None
         self.temporal_rois = []
         self.roi_ttl = 30
 
         self.frame_id = 0
-        self.last_send = time.time()
         self.audio_risk = 0.0  # Updated by AudioMonitor
         self.audio_monitor = None
 
@@ -337,7 +340,15 @@ class CameraThread(threading.Thread):
         h, w = frame.shape[:2]
         self.encoder.current_codec = control['CODEC']
         self.encoder.current_bitrate = control['BITRATE']
+        stream = bool(control.get('STREAM', True))
+        self.encoder.enabled = stream
         self.encoder.apply_state(STATE_NORMAL, self.target_fps, src_size=(w, h))
+        # 2.6, as capture_stream: the stored stream as encoder-native ROI segments
+        if control.get('RECORD_DIR'):
+            from roi_recorder import RoiSegmentRecorder
+            self.recorder = RoiSegmentRecorder(os.path.join(control['RECORD_DIR'], self._event_tag))
+            self.recorder.set_state(STATE_NORMAL, self.encoder.current_w, self.encoder.current_h,
+                                    self.encoder.current_fps, self.encoder.current_gop)
         print(f"[{self.camera_id}] Started: {source} -> UDP port {self.encoder.udp_port} "
               f"| risk model: {self.risk_model.describe()}")
 
@@ -371,6 +382,7 @@ class CameraThread(threading.Thread):
                                          POST_EVENT_SECONDS, self.target_fps,
                                          encoder=control.get('ARCHIVE_ENCODER'))
 
+        pacer = LoopPacer(self.target_fps, sleep=lambda s: time.sleep(s))
         try:
             while self.running:
                 ret, frame = cap.read()
@@ -386,27 +398,19 @@ class CameraThread(threading.Thread):
                 scene_change_score = 0.0
                 if self.prev_frame_gray is not None and self.prev_frame_gray.shape == frame_gray.shape:
                     diff = cv2.absdiff(frame_gray, self.prev_frame_gray)
-                    scene_change_score = float(np.mean(diff)) / 128.0
+                    # exact integer sum: the value of np.mean(diff), 20 times faster at 1080p
+                    scene_change_score = cv2.sumElems(diff)[0] / diff.size / 128.0
                 self.prev_frame_gray = frame_gray
 
-                # ── Low-light enhancement (CLAHE, stronger when very dark) ──
+                # Detection. Dark frames are enhanced for the detector, and get a
+                # lower confidence so weak detections survive
                 frame_mean = float(cv2.mean(frame_gray)[0])
-                is_low_light = frame_mean < 80
-                if is_low_light:
-                    clip = 4.0 if frame_mean < 40 else 3.0
-                    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-                    l, a, b = cv2.split(lab)
-                    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
-                    l = clahe.apply(l)
-                    enhanced = cv2.merge([l, a, b])
-                    detect_frame = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
-                else:
-                    detect_frame = frame
-
-                # Detection (lower confidence in low light so weak detections survive)
+                is_low_light = frame_mean < LOW_LIGHT_MEAN
                 detect_n = control.get('DETECT_EVERY_N', 3)
                 if self.frame_id % max(1, int(detect_n)) == 0:
-                    new_rois = self.detector.detect(detect_frame, conf=0.20 if is_low_light else 0.30)
+                    new_rois = self.detector.detect(
+                        low_light_enhance(frame, frame_mean) if is_low_light else frame,
+                        conf=0.20 if is_low_light else 0.30)
                     self.temporal_rois = merge_rois(self.temporal_rois, new_rois, self.roi_ttl)
                 else:
                     self.temporal_rois = [tr for tr in self.temporal_rois if tr["ttl"] > 0]
@@ -476,6 +480,10 @@ class CameraThread(threading.Thread):
                 if self.surveillance_state != prev_state:
                     self.encoder.current_bitrate = control['BITRATE']
                     self.encoder.apply_state(self.surveillance_state, self.target_fps)
+                    if self.recorder:
+                        self.recorder.set_state(self.surveillance_state, self.encoder.current_w,
+                                                self.encoder.current_h, self.encoder.current_fps,
+                                                self.encoder.current_gop)
 
                 # One copy of the original frame per loop, shared by the
                 # pre-event buffer and every open event archive.
@@ -521,7 +529,9 @@ class CameraThread(threading.Thread):
                 self.evidence.frame(frame_keep, frame_meta, now_t)
 
                 # Compress and encode
-                if self.use_optimizer:
+                if not stream:
+                    eff_bg_scale = 1.0      # no UDP stream to budget
+                elif self.use_optimizer:
                     optimizer.update_budget(control['BITRATE'])
                     opt = optimizer.compute_allocation(rois, frame, self.surveillance_state)
                     eff_bg_scale = opt["bg_scale"]
@@ -533,20 +543,30 @@ class CameraThread(threading.Thread):
                 else:
                     profile = STATE_COMPRESSION[self.surveillance_state]
                     eff_bg_scale = profile["BG_SCALE"] if profile["BG_SCALE"] is not None else control['BG_SCALE']
-                recon_frame = reconstruct_background_with_rois(
-                    frame, rois, eff_bg_scale,
-                    control['PRIVACY_BLUR'], control['ETHICAL_MODE'], control['MASK_FACES']
-                )
-
-                out_w = self.encoder.current_w or w
-                out_h = self.encoder.current_h or h
-                if out_w != w or out_h != h:
-                    out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                # Composed frame: only the UDP stream and the privacy modes need it
+                private = control['PRIVACY_BLUR'] or control['ETHICAL_MODE'] or control['MASK_FACES']
+                if stream or private:
+                    recon_frame = reconstruct_background_with_rois(
+                        frame, rois, eff_bg_scale,
+                        control['PRIVACY_BLUR'], control['ETHICAL_MODE'], control['MASK_FACES']
+                    )
                 else:
-                    out_frame = recon_frame
-                # W3: the streamed video is decimated per state; analysis is not
+                    recon_frame = frame
+
+                # W3: the streamed and the recorded video are decimated per state;
+                # analysis is not
                 if self.decimator.keep(self.surveillance_state):
-                    self.encoder.write(out_frame.tobytes())
+                    if stream:
+                        out_w = self.encoder.current_w or w
+                        out_h = self.encoder.current_h or h
+                        if out_w != w or out_h != h:
+                            out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                        else:
+                            out_frame = recon_frame
+                        self.encoder.write(out_frame.tobytes())
+                    if self.recorder:
+                        # original pixels: region quality is the encoder's job
+                        self.recorder.record(recon_frame if private else frame, rois)
 
                 # Rolling pre-event buffer: original frames, every analysed frame,
                 # bounded by PRE_EVENT_SECONDS
@@ -611,16 +631,15 @@ class CameraThread(threading.Thread):
                 # halving in NORMAL with no ROI also slowed detection and the
                 # pre-event buffer (it delayed or missed events in the W3 replay,
                 # task 2.15); quiet periods now save on the streamed video only.
-                elapsed = time.time() - self.last_send
-                sleep_time = max(0, (1.0 / self.target_fps) - elapsed)
-                time.sleep(sleep_time)
-                self.last_send = time.time()
+                pacer.wait()
 
         except Exception as e:
             print(f"[{self.camera_id}] Error: {e}")
         finally:
             cap.release()
             self.encoder.stop()
+            if self.recorder is not None:
+                self.recorder.close()
             # Evidence first: close the open archive (marked truncated) and
             # let every event archive finish encoding.
             if self.evidence is not None:
@@ -890,8 +909,20 @@ def main():
                              "evaluation/test_onnx_detector.py)")
     parser.add_argument("--preview-every", type=int, default=1,
                         help="send the dashboard preview on every N-th analysed frame (default 1)")
+    parser.add_argument("--record-dir", type=str, default=None,
+                        help="also record every camera's stored stream as encoder-native ROI "
+                             "segments (closed GOPs) under <dir>/<camera-id>/, as capture_stream")
+    parser.add_argument("--no-stream", action="store_true",
+                        help="record only (needs --record-dir): no UDP stream, and none of the "
+                             "rate allocation and frame composition that serve it")
     args = parser.parse_args()
     control['PREVIEW_EVERY_N'] = max(1, args.preview_every)
+    if args.record_dir:
+        control['RECORD_DIR'] = args.record_dir
+    if args.no_stream:
+        if not args.record_dir:
+            parser.error("--no-stream needs --record-dir (nothing would be stored)")
+        control['STREAM'] = False
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)

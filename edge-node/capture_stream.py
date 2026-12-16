@@ -24,11 +24,11 @@ import yaml
 import datetime
 import collections
 import json
-from detector import Detector
+from detector import LOW_LIGHT_MEAN, Detector, low_light_enhance
 from temporal_policy import (  # W3: risk-state temporal adaptation
     STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
     RISK_NORMAL_THRESHOLD, RISK_ALERT_THRESHOLD, RISK_CRITICAL_EXIT_THRESHOLD,
-    HYSTERESIS_FRAMES, StateFrameDecimator, TimeWindowBuffer,
+    HYSTERESIS_FRAMES, LoopPacer, StateFrameDecimator, TimeWindowBuffer,
     state_output_fps, state_gop, STATE_WIDTH, state_size as policy_state_size)
 # Risk score + state machine (original, or calibrated with --risk-model).
 # risk_score stays importable from here for the evaluation scripts.
@@ -116,6 +116,8 @@ control = {
     "BITRATE": 2000,     # kbps
     "PREVIEW_EVERY_N": 1,  # dashboard preview on every N-th analysed frame
     "DETECTOR": "yolo",    # yolo (PyTorch, as evaluated) or yolo-onnx (ONNX Runtime)
+    "STREAM": True,        # False (--no-stream): record only; no UDP stream, rate allocator
+                           # or composed frame (the prototype's pixel-domain path)
 }
 
 # -------------------- Risk / Event-State Constants --------------------
@@ -169,6 +171,7 @@ class CodecManager:
 
     def __init__(self):
         self.process = None
+        self.enabled = True        # False: keep the state's size / fps / GOP, start no encoder
         self.current_state = None
         self.native_fps = 15
         self.current_w = 0
@@ -194,6 +197,8 @@ class CodecManager:
             gop_size = fps * 2
         self.current_gop = gop_size
 
+        if not self.enabled:
+            return
         if codec == 'vvc_test' or codec == 'neural_test':
             print(f"[CodecManager] Stubbing experimental codec: {codec}")
             return
@@ -565,7 +570,6 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         return
 
     frame_id = 0
-    last_send = time.time()
     last_codec = control['CODEC']
     last_bitrate = control['BITRATE']
     last_restart = time.monotonic()
@@ -603,6 +607,8 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     codec_manager.current_codec = control['CODEC']
     codec_manager.current_bitrate = control['BITRATE']
     codec_manager.current_udp_port = udp_port
+    stream = bool(control.get('STREAM', True))
+    codec_manager.enabled = stream
     codec_manager.apply_state(STATE_NORMAL, target_fps, src_size=(w, h))
     # 2.6: optional encoder-native ROI recording of the stored stream
     recorder = None
@@ -618,6 +624,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         resolution=(w, h),
     )
 
+    pacer = LoopPacer(target_fps, sleep=lambda s: time.sleep(s))
     try:
         rois = []
         while True:
@@ -655,31 +662,21 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             diff = None  # reset each frame; only set when prev exists
             if prev_frame_gray is not None and prev_frame_gray.shape == frame_gray.shape:
                 diff = cv2.absdiff(frame_gray, prev_frame_gray)
-                scene_change_score = float(np.mean(diff)) / 128.0
+                # exact integer sum: the value of np.mean(diff), 20 times faster at 1080p
+                scene_change_score = cv2.sumElems(diff)[0] / diff.size / 128.0
             else:
                 scene_change_score = 0.0
             prev_frame_gray = frame_gray
 
-            # ── Low-light enhancement (CLAHE) ──
-            frame_mean = float(cv2.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))[0])
-            is_low_light = frame_mean < 80
-            if is_low_light:
-                # Adaptive CLAHE: stronger clip for very dark scenes
-                clip = 4.0 if frame_mean < 40 else 3.0
-                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-                l, a, b = cv2.split(lab)
-                clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
-                l = clahe.apply(l)
-                enhanced = cv2.merge([l, a, b])
-                detect_frame = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
-            else:
-                detect_frame = frame
-
             # ── YOLO Detection ──
-            # Use a lower confidence threshold in low-light so weak detections aren't dropped
-            yolo_conf = 0.20 if is_low_light else 0.30
+            # Dark frames are enhanced for the detector, and get a lower
+            # confidence threshold so weak detections aren't dropped
+            frame_mean = float(cv2.mean(frame_gray)[0])
+            is_low_light = frame_mean < LOW_LIGHT_MEAN
             if frame_id % max(1, int(control['DETECT_EVERY_N'])) == 0:
-                new_rois = detector.detect(detect_frame, conf=yolo_conf)
+                new_rois = detector.detect(
+                    low_light_enhance(frame, frame_mean) if is_low_light else frame,
+                    conf=0.20 if is_low_light else 0.30)
                 temporal_rois = merge_rois(temporal_rois, new_rois, roi_ttl)
             else:
                 temporal_rois = [tr for tr in temporal_rois if tr["ttl"] > 0]
@@ -730,7 +727,9 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # ── Risk-aware compression profile ──
             # (computed before the state-change restart below, so a new
             # state's encoder starts at that state's target bitrate)
-            if use_optimizer:
+            if not stream:
+                eff_bg_scale = 1.0      # no UDP stream to budget
+            elif use_optimizer:
                 optimizer.update_budget(control['BITRATE'])
                 opt = optimizer.compute_allocation(rois, frame, surveillance_state)
                 eff_bg_scale = opt["bg_scale"]
@@ -807,27 +806,30 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             evidence.frame(frame_keep, frame_meta, now_t)
 
             # ── Compose frame with effective parameters ──
-            recon_frame = reconstruct_background_with_rois(
-                frame, rois, eff_bg_scale,
-                control['PRIVACY_BLUR'], control['ETHICAL_MODE'], control['MASK_FACES']
-            )
-
-            # Resize frame to match adapted resolution, then push to H.265 UDP stream
-            out_w = codec_manager.current_w or w
-            out_h = codec_manager.current_h or h
-            if out_w != w or out_h != h:
-                out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            # (only the UDP stream and the privacy modes need it)
+            private = control['PRIVACY_BLUR'] or control['ETHICAL_MODE'] or control['MASK_FACES']
+            if stream or private:
+                recon_frame = reconstruct_background_with_rois(
+                    frame, rois, eff_bg_scale,
+                    control['PRIVACY_BLUR'], control['ETHICAL_MODE'], control['MASK_FACES']
+                )
             else:
-                out_frame = recon_frame
+                recon_frame = frame
+
             # W3: stored stream is decimated per state; analysis is not.
             if storage_decimator.keep(surveillance_state):
-                codec_manager.write(out_frame.tobytes())
+                if stream:
+                    # Resize to the state's resolution, then push to the H.265 UDP stream
+                    out_w = codec_manager.current_w or w
+                    out_h = codec_manager.current_h or h
+                    if out_w != w or out_h != h:
+                        out_frame = cv2.resize(recon_frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                    else:
+                        out_frame = recon_frame
+                    codec_manager.write(out_frame.tobytes())
                 if recorder:
-                    sx, sy = out_w / w, out_h / h
-                    recorder.push(out_frame, [
-                        {"bbox": [int(r["bbox"][0] * sx), int(r["bbox"][1] * sy),
-                                  int(r["bbox"][2] * sx), int(r["bbox"][3] * sy)],
-                         "priority": r.get("priority", "low")} for r in rois])
+                    # original pixels: region quality is the encoder's job
+                    recorder.record(recon_frame if private else frame, rois)
 
             # Maintain rolling pre-event buffer (original full-res frames,
             # every analysed frame, bounded by PRE_EVENT_SECONDS)
@@ -915,10 +917,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # old NORMAL-state loop slow-down also slowed detection and the
             # pre-event buffer; temporal savings now come from decimating
             # the stored stream only (storage_decimator above).
-            elapsed    = time.time() - last_send
-            sleep_time = max(0, (1.0 / target_fps) - elapsed)
-            time.sleep(sleep_time)
-            last_send  = time.time()
+            pacer.wait()
 
     except KeyboardInterrupt:
         print("Interrupted")
@@ -948,6 +947,9 @@ if __name__ == "__main__":
     parser.add_argument("--record-dir", type=str, default=None,
                         help="2.6: also record the stored stream as encoder-native ROI "
                              "segments (closed GOPs) under <dir>/<camera-id>/")
+    parser.add_argument("--no-stream", action="store_true",
+                        help="record only (needs --record-dir): no UDP stream, and none of the "
+                             "rate allocation and frame composition that serve it")
     parser.add_argument("--risk-model", type=str, default=None,
                         help="3.5: calibrated risk-model settings (risk_model_<name>.json from "
                              "evaluation/risk_calibration.py); default: original model")
@@ -967,6 +969,10 @@ if __name__ == "__main__":
         control['PREVIEW_EVERY_N'] = max(1, args.preview_every)
     if args.record_dir:
         control['RECORD_DIR'] = args.record_dir
+    if args.no_stream:
+        if not args.record_dir:
+            parser.error("--no-stream needs --record-dir (nothing would be stored)")
+        control['STREAM'] = False
     if args.risk_model:
         control['RISK_MODEL'] = args.risk_model
     main(args.server, args.cam, args.fps, args.config, args.camera_id, args.udp_port, args.use_optimizer)

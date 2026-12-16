@@ -24,6 +24,7 @@ recall simulator (evaluation/w3_event_recall.py) run the same code.
 
 import collections
 import math
+import time
 
 STATE_NORMAL = "normal"
 STATE_ALERT = "alert"
@@ -127,6 +128,33 @@ class StateFrameDecimator:
         keep = (self._phase % k) == 0
         self._phase += 1
         return keep
+
+
+class LoopPacer:
+    """Holds a live node's analysis loop at `fps` on average.
+
+    Frames do not cost the same: the detector runs on every third one. Each
+    frame is due one period after the previous one was DUE, not after it was
+    finished, so the overrun of a detection frame is made up on the next two.
+    (Until 2026-12-16 the nodes slept the rest of each frame's own period and
+    lost every overrun: a 720p camera that could be analysed at 19.8 fps ran at
+    12.2.) More than max_lag_s behind, the schedule restarts from now, so a
+    stall is not followed by a burst.
+    """
+
+    def __init__(self, fps, max_lag_s=1.0, clock=time.monotonic, sleep=time.sleep):
+        self.period, self.max_lag_s = 1.0 / fps, max_lag_s
+        self._clock, self._sleep = clock, sleep
+        self._due = clock()
+
+    def wait(self):
+        """Once per frame, at the end of the loop."""
+        self._due += self.period
+        now = self._clock()
+        if now < self._due:
+            self._sleep(self._due - now)
+        elif now - self._due > self.max_lag_s:
+            self._due = now
 
 
 class TimeWindowBuffer:

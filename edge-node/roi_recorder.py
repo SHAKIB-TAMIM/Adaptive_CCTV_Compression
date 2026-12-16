@@ -18,6 +18,17 @@ Per state:
 A neutral full-frame region is always attached: frames with and without
 ROI side data in one session segfaulted ffmpeg 6.1 libx265.
 
+Both nodes hand over the ORIGINAL frame through record() (since 2026-12-16;
+before, the recorder got the frame composed for the UDP stream, whose
+background had been down- and upscaled): region quality is set in the encoder
+only, as in the offline evaluation. In a privacy mode the node passes its
+masked frame instead.
+
+At most MAX_PENDING_MB of raw frames wait for the encoder. When it is slower
+than the scene (1080p CRITICAL on a 2-core CPU), the capture loop waits for it,
+as it does for the UDP stream's encoder: no stored frame is dropped, and the
+memory stays bounded (it grew by 5 GB in a minute before 2026-12-16).
+
 Each closed segment is appended to <out_dir>/segments.jsonl with its state,
 frame count, regions and SHA-256, ready for the forensic chain.
 """
@@ -31,11 +42,14 @@ import sys
 import threading
 import time
 
+import cv2
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evaluation"))
 
 from temporal_policy import STATE_NORMAL, STATE_CRITICAL  # noqa: E402
 
 DEFAULT_OFFSETS = {"q_high": -0.10, "q_med": -0.05, "q_bg": 0.10}
+MAX_PENDING_MB = 256
 
 
 def _merge(boxes, w, h, max_regions=8, pad=8, min_size=64):
@@ -45,12 +59,16 @@ def _merge(boxes, w, h, max_regions=8, pad=8, min_size=64):
 
 class RoiSegmentRecorder:
     def __init__(self, out_dir, codec="libx265", crf=28, preset="veryfast",
-                 offsets=None):
+                 offsets=None, max_pending_mb=MAX_PENDING_MB):
         self.out_dir = out_dir
         os.makedirs(out_dir, exist_ok=True)
         self.codec, self.crf, self.preset = codec, crf, preset
         self.off = dict(DEFAULT_OFFSETS, **(offsets or {}))
         self._buf, self._boxes = [], []
+        self._t = [None, None]          # wall-clock time of the segment's first / last frame
+        self._room = threading.Condition()
+        self._pending_bytes, self._max_pending = 0, int(max_pending_mb * 2 ** 20)
+        self.held_s = 0.0               # time flush() waited for the encoder
         self.state = None
         self.w = self.h = self.fps = self.gop = None
         self._seq = 0
@@ -70,16 +88,40 @@ class RoiSegmentRecorder:
         frame coordinates. Call only for frames the decimator keeps."""
         if self.state is None:
             raise RuntimeError("set_state() must be called before push()")
+        now = time.time()
+        self._t = [now if not self._buf else self._t[0], now]
         self._buf.append(frame.tobytes())
         self._boxes.extend({"bbox": list(r["bbox"]), "priority": r.get("priority", "low")}
                            for r in rois)
         if len(self._buf) >= self.gop:
             self.flush()
 
+    def record(self, frame, rois):
+        """One kept frame as analysed (any size), with its ROIs in the same
+        coordinates: scaled to the state's stored size, then push()."""
+        h, w = frame.shape[:2]
+        if (w, h) != (self.w, self.h):
+            frame = cv2.resize(frame, (self.w, self.h), interpolation=cv2.INTER_AREA)
+        sx, sy = self.w / w, self.h / h
+        self.push(frame, [{"bbox": [int(r["bbox"][0] * sx), int(r["bbox"][1] * sy),
+                                    int(r["bbox"][2] * sx), int(r["bbox"][3] * sy)],
+                           "priority": r.get("priority", "low")} for r in rois])
+
+    def pending(self):
+        """Segments handed over but not yet picked up by the encoder thread."""
+        return self._q.qsize()
+
     def flush(self):
         if self._buf:
+            size = sum(map(len, self._buf))
+            t0 = time.monotonic()
+            with self._room:
+                while self._pending_bytes and self._pending_bytes + size > self._max_pending:
+                    self._room.wait()
+                self._pending_bytes += size
+            self.held_s += time.monotonic() - t0
             self._q.put((self._seq, self.state, self.w, self.h, self.fps, self.gop,
-                         self._buf, self._boxes))
+                         self._buf, self._boxes, self._t))
             self._seq += 1
         self._buf, self._boxes = [], []
 
@@ -104,14 +146,20 @@ class RoiSegmentRecorder:
             item = self._q.get()
             if item is None:
                 return
-            seq, state, w, h, fps, gop, frames, boxes = item
+            seq, state, w, h, fps, gop, frames, boxes, t = item
+            size = sum(map(len, frames))
             try:
-                self._encode(seq, state, w, h, fps, gop, frames, boxes)
+                self._encode(seq, state, w, h, fps, gop, frames, boxes, t)
             except Exception as e:      # never take the capture loop down
                 self.errors.append(f"segment {seq}: {e}")
                 print(f"[roi-recorder] segment {seq} failed: {e}")
+            finally:
+                del item, frames
+                with self._room:
+                    self._pending_bytes -= size
+                    self._room.notify_all()
 
-    def _encode(self, seq, state, w, h, fps, gop, frames, boxes):
+    def _encode(self, seq, state, w, h, fps, gop, frames, boxes, t=(None, None)):
         rects = _merge(boxes, w, h) if state != STATE_CRITICAL else []
         name = f"seg_{seq:06d}_{state}.mp4"
         path = os.path.join(self.out_dir, name)
@@ -134,6 +182,7 @@ class RoiSegmentRecorder:
             fh.write(json.dumps({"seq": seq, "file": name, "state": state,
                                  "frames": len(frames), "fps": round(fps, 4),
                                  "size": [w, h], "bytes": os.path.getsize(path),
+                                 "t_first": t[0], "t_last": t[1],
                                  "regions": [list(r) for r in rects],
                                  "offsets": self.off, "sha256": sha,
                                  "encode_s": round(time.time() - t0, 3)}) + "\n")
