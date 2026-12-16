@@ -21,16 +21,32 @@ Measure on an idle machine: background jobs distort every number here.
 Stages also include the rate optimiser (compute_allocation) and frame decode,
 which the first version (C61) left in the unaccounted remainder.
 
+What the node stores (2026-12-16): until then every run here timed the node
+with its UDP stream only (rate allocator, composed frame, bitrate-controlled
+x265), not with the encoder-native ROI recorder that the paper describes.
+  (default)              UDP stream only, as in C61 / C62 / C65 / C72 / C77
+  --record               UDP stream and ROI recorder
+  --record --no-stream   ROI recorder only: the node as described in the paper
+recorder_held_s is the time the loops waited for a recorder that was behind
+(its raw frames are bounded, roi_recorder.MAX_PENDING_MB).
+fps_loop_per_camera counts the time until the loop ends; fps_per_camera (the
+older field) also includes the shutdown, when archives and segments finish.
+cpu_s_per_frame and cpu_pct_of_one_core cover the node's own process only;
+cpu_encoders_s_per_frame adds all ffmpeg children (RUSAGE_CHILDREN).
+
 Usage:
   python3 evaluation/node_benchmark.py --out experiments/node_bench_<date> \
       --clip data/thesis_clips/crowd.mp4 --cameras 1,2,4 --duration 60 [--unpaced] \
-      [--risk-model risk_model_learned.json] [--detector yolo-onnx] [--preview-every 3]
+      [--risk-model risk_model_learned.json] [--detector yolo-onnx] [--preview-every 3] \
+      [--record [--no-stream]]
 """
 
 import argparse
 import datetime
 import json
 import os
+import resource
+import shutil
 import sys
 import tempfile
 import threading
@@ -84,10 +100,34 @@ class StageTimer:
         return inner
 
 
-def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
+def recorder_stats(rec_dir):
+    """What the ROI recorder wrote: per state, segments, frames, seconds of
+    stored video and encode time (one encode at a time per camera)."""
+    out = {}
+    for f in sorted(Path(rec_dir).glob("*/segments.jsonl")):
+        for line in f.read_text().splitlines():
+            s = json.loads(line)
+            for k in (s["state"], "all"):
+                d = out.setdefault(k, {"segments": 0, "frames": 0, "video_s": 0.0, "encode_s": 0.0, "bytes": 0})
+                d["segments"] += 1
+                d["frames"] += s["frames"]
+                d["video_s"] += s["frames"] / s["fps"]
+                d["encode_s"] += s["encode_s"]
+                d["bytes"] += s["bytes"]
+    return {k: {a: round(v, 2) for a, v in d.items()} for k, d in out.items()}
+
+
+def children_cpu_s():
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
+def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1, record=False, stream=True):
+    import roi_recorder
     real_cv2 = cm.cv2
     stop_at = [None]
     threads = []
+    ends, pending, cpu_at_end = [], [], []
 
     class LoopCam:
         """The clip, looped until the measurement ends."""
@@ -110,6 +150,11 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
 
         def _read(self):
             if stop_at[0] is not None and time.time() >= stop_at[0]:
+                if not ends:
+                    ct = proc.cpu_times()
+                    cpu_at_end.append(ct.user + ct.system)
+                    pending.extend(t.recorder.pending() for t in threads if t.recorder is not None)
+                ends.append(time.time())
                 for t in threads:
                     t.running = False
                 return False, None
@@ -139,7 +184,8 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
                  jpeg=cm.jpeg_encode_b64, recon=cm.reconstruct_background_with_rois,
                  merge=cm.merge_rois, sleep=cm.time.sleep,
                  alloc=cm.AdaptiveRateAllocator.compute_allocation,
-                 preview_n=cm.control.get("PREVIEW_EVERY_N", 1))
+                 preview_n=cm.control.get("PREVIEW_EVERY_N", 1),
+                 record=roi_recorder.RoiSegmentRecorder.record)
     tmp = tempfile.mkdtemp(prefix="node_bench_")
     cm.cv2, cm.EVENT_DIR = CV2Proxy(), tmp
     cm.datetime = types.SimpleNamespace(datetime=PinnedDT)
@@ -149,6 +195,10 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
     cm.merge_rois = timer.wrap("roi_merge", saved["merge"])
     cm.AdaptiveRateAllocator.compute_allocation = timer.wrap("optimizer", saved["alloc"])
     cm.control["PREVIEW_EVERY_N"] = preview_every
+    cm.control["STREAM"] = stream
+    if record:
+        cm.control["RECORD_DIR"] = os.path.join(tmp, "rec")
+    roi_recorder.RoiSegmentRecorder.record = timer.wrap("record", saved["record"])
     if unpaced:
         cm.time = types.SimpleNamespace(**{k: getattr(time, k) for k in ("time", "perf_counter", "monotonic")},
                                         sleep=lambda s: None)
@@ -164,6 +214,8 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
             threads.append(t)
         proc = psutil.Process()
         proc.cpu_percent(None)
+        ct = proc.cpu_times()
+        cpu0, child0 = ct.user + ct.system, children_cpu_s()
         e0, t0 = rapl_uj(), time.time()
         stop_at[0] = t0 + duration
         for t in threads:
@@ -175,7 +227,10 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
         wall = time.time() - t0
         cpu = proc.cpu_percent(None)
         e1 = rapl_uj()
+        child_cpu = children_cpu_s() - child0
         frames = [t.frame_id for t in threads]
+        rec_errors = [e for t in threads if t.recorder is not None for e in t.recorder.errors]
+        rec = recorder_stats(os.path.join(tmp, "rec")) if record else None
     finally:
         cm.cv2, cm.datetime, cm.EVENT_DIR, cm.requests.post = (saved["cv2"], saved["datetime"],
                                                                saved["EVENT_DIR"], saved["post"])
@@ -183,7 +238,11 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
         cm.merge_rois = saved["merge"]
         cm.AdaptiveRateAllocator.compute_allocation = saved["alloc"]
         cm.control["PREVIEW_EVERY_N"] = saved["preview_n"]
+        cm.control["STREAM"] = True
+        cm.control.pop("RECORD_DIR", None)
+        roi_recorder.RoiSegmentRecorder.record = saved["record"]
         cm.time = time
+        shutil.rmtree(tmp, ignore_errors=True)      # clips and archives of this run only
     total = sum(frames)
     stages = sum(timer.t.values()) / max(total, 1)
     res = {"cameras": n_cams, "unpaced": unpaced, "wall_s": round(wall, 1),
@@ -195,7 +254,15 @@ def run(cm, clip, n_cams, duration, unpaced, settings, det, preview_every=1):
            "unaccounted_ms_per_frame": round(1e3 * (n_cams * wall / max(total, 1) - stages), 2),
            "energy_j_per_frame": round((e1 - e0) / 1e6 / max(total, 1), 4)
            if e0 is not None and e1 is not None and e1 >= e0 else "unavailable (RAPL not readable)",
-           "risk_model": threads[0].risk_model.name if threads else None}
+           "risk_model": threads[0].risk_model.name if threads else None,
+           "stores": ("stream + recorder" if stream else "recorder") if record else "stream",
+           "loop_s": round(max(ends) - t0, 2),
+           "fps_loop_per_camera": [round(f / (max(ends) - t0), 2) for f in frames],
+           "cpu_node_s_per_frame": round((cpu_at_end[0] - cpu0) / max(total, 1), 4),
+           "cpu_encoders_s_per_frame": round(child_cpu / max(total, 1), 4),
+           "shutdown_s": round(wall - (max(ends) - t0), 2),
+           "recorder": rec, "recorder_pending_at_stop": pending, "recorder_errors": rec_errors,
+           "recorder_held_s": [round(t.recorder.held_s, 2) for t in threads if t.recorder is not None]}
     return res
 
 
@@ -211,7 +278,11 @@ def main():
                    help="yolo: PyTorch (as evaluated); yolo-onnx: ONNX Runtime")
     p.add_argument("--preview-every", type=int, default=1,
                    help="dashboard preview on every N-th analysed frame (node default 1)")
+    p.add_argument("--record", action="store_true", help="run the encoder-native ROI recorder")
+    p.add_argument("--no-stream", action="store_true", help="no UDP stream (needs --record)")
     a = p.parse_args()
+    if a.no_stream and not a.record:
+        p.error("--no-stream needs --record")
     cm = load_cm()
     from detector import Detector
     from risk_model import load_settings
@@ -222,7 +293,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     results = []
     for n in [int(x) for x in a.cameras.split(",")]:
-        r = run(cm, Path(a.clip), n, a.duration, a.unpaced, settings, det, max(1, a.preview_every))
+        r = run(cm, Path(a.clip), n, a.duration, a.unpaced, settings, det, max(1, a.preview_every),
+                record=a.record, stream=not a.no_stream)
         r["clip"] = a.clip
         results.append(r)
         print(json.dumps(r), flush=True)

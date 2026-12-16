@@ -56,7 +56,8 @@ def main():
            "windows": windows, "runs": {}}
     for node, before, after in RUNS:
         res = json.load(open(run / node / "results.json"))["results"][0]
-        fps, cores = res["fps_per_camera"][0], res["cpu_pct_of_one_core"] / 100
+        fps = res.get("fps_loop_per_camera", res["fps_per_camera"])[0]   # older runs lack the first
+        cores = res["cpu_pct_of_one_core"] / 100
         p_node = windows[node]["mean_w"]
         p_idle = (windows[before]["mean_w"] + windows[after]["mean_w"]) / 2
         d, lo, hi = p_node - p_idle, p_node - max(idle), p_node - min(idle)

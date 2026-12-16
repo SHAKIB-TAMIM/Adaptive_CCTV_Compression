@@ -19,7 +19,8 @@ Isolation (nothing outside --out is written):
 
 A tee sees every set_state/push the node makes and mirrors them into a
 second recorder with NEUTRAL offsets (same frames, states and GOPs), so the
-ROI effect is measured on identical input.
+ROI effect is measured on identical input. Since 2026-12-16 the node records
+the original pixels (C40 / C41 were measured on its composed frames).
 
 Checks:
   1. every pushed frame is in a segment, in push order;
