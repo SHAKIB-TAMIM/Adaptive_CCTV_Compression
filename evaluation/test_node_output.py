@@ -368,6 +368,11 @@ import camera_manager as cm
 cm.sio = types.SimpleNamespace(connect=lambda *a, **k: None, emit=lambda *a, **k: None, disconnect=lambda: None)
 box = [{{"bbox": [100, 60, 160, 200], "priority": "high", "class": 0, "conf": 0.9}}]
 cm.audio_term = lambda a: 0.30                  # person + loud sound: CRITICAL at any hour
+_init = cm.CameraThread.__init__
+def _loud(self, *a, **k):                       # the sound counts only while it is heard
+    _init(self, *a, **k)
+    self.audio_risk, self.audio_until = 1.0, float("inf")
+cm.CameraThread.__init__ = _loud
 cm.Detector = lambda **k: types.SimpleNamespace(detect=lambda f, conf=0.3: [dict(b) for b in box])
 sys.argv = ["camera_manager.py"] + {args!r}
 cm.main()
