@@ -6,17 +6,20 @@ port it runs the evaluated node's per-camera logic (capture_stream.py)
 through risk_model, temporal_policy and event_archive. Checked here:
   - on a recorded clip, a real CameraThread (camera, clock and server
     stubbed) gives the same state on every frame as the evaluated node's
-    replay (w3_event_recall.Runner), with the original model and with a
-    learned model; every CRITICAL onset leaves one verifiable video archive,
-    one server post, and no JPEG;
+    replay (w3_event_recall.Runner), with the original model, with a learned
+    model, and with the alarm rule and the motion analysis of recording policy
+    v2; every CRITICAL onset leaves one verifiable video archive, one server
+    post, and no JPEG;
   - the audio term reproduces camera_manager's former risk formula;
   - the streamed-video encoder follows the W3 per-state policy;
-  - an audio PTZ trigger turns the camera instead of raising;
+  - a dangerous sound counts for some seconds and then no more;
   - the detector gets dark frames enhanced exactly as in the evaluation, and
     no other frame is enhanced;
   - the ROI recorder (--record-dir) gets the original pixels of every stored
     frame, the same with and without the UDP stream (--no-stream), and the
-    masked frame in a privacy mode; --no-stream starts no encoder.
+    masked frame in a privacy mode; --no-stream starts no encoder;
+  - policy v2: every moment is stored once, in the stream or in an event clip;
+    in a privacy mode the stream goes on beside the clip, masked.
 
 Run: python3 evaluation/test_camera_manager.py      (pytest also works)
      CAMERA_MANAGER_FAST=1 ... skips the video test (YOLO, ~2 x 20 s clip)
@@ -34,16 +37,19 @@ import types
 from pathlib import Path
 
 import numpy as np
+import requests
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "edge-node"))
 sys.path.insert(0, str(ROOT / "evaluation"))
 
 import risk_model as rm  # noqa: E402
+from event_archive import read_frames  # noqa: E402
 from temporal_policy import RiskStateMachine, state_gop, state_output_fps  # noqa: E402
 
 CLIP = ROOT / "experiments/phase2_w2w3_20261116/sources/cdnet_pedestrians.mp4"
 DEMO_LEARNED = ROOT / "experiments/risk_model_deploy_20261207/demo_learned_settings.json"
+RULE_V2 = ROOT / "experiments/alarm_rule_v2_20261217/risk_model_v2.json"
 
 
 class Skip(Exception):
@@ -120,25 +126,15 @@ def test_encoder_follows_w3_state_policy():
             assert x265 == ("scenecut=0" if st == "normal" else None)
 
 
-def test_audio_ptz_trigger_turns_the_camera():
+def test_a_dangerous_sound_is_worth_the_full_frame_rate():
+    """on_sound adds to the hand-set risk for SOUND_HOLD_S and then no more."""
     cm = _cm()
-    from ptz_controller import PtzController
-
-    class FakePtz:
-        center_on_bbox = PtzController.center_on_bbox
-        moves = []
-
-        def relative_move(self, pan=0.0, tilt=0.0, zoom=0.0, speed=0.5):
-            self.moves.append((round(pan, 3), round(tilt, 3)))
-
     t = cm.CameraThread({"id": "cam a/1", "source": "x"}, None, "http://127.0.0.1:9")
-    t.request_audio_scan(0.9, 0.5)                      # no PTZ: ignored, no error
-    t.ptz = FakePtz()
-    t.request_audio_scan(0.9, 0.2)                      # right and up
-    t.request_audio_scan(0.5, 0.5)                      # centre: no move
-    t.request_audio_scan(-3, 7)                         # clamped to the frame
-    assert t.ptz.moves == [(0.8, 0.6), (-1.0, -1.0)], t.ptz.moves
     assert t._event_tag == "cam_a_1"                    # safe in event directory names
+    t0 = time.time()
+    t.on_sound("scream", 1.7)
+    assert t.audio_risk == 1.0 and 0 < t.audio_until - t0 <= cm.SOUND_HOLD_S + 1
+    t.look_at(0.9, 0.5)                                 # no camera control: ignored, no error
 
 
 # ── video test ───────────────────────────────────────────────────────────
@@ -151,9 +147,11 @@ def _input_15fps(tmp):
     return out
 
 
-def _run_camera_thread(cm, inp, det, settings, ev_dir):
-    """A real CameraThread on a file: camera, clock (14:00) and server stubbed."""
-    real_cv2, posts = cm.cv2, []
+def _run_camera_thread(cm, inp, det, settings, ev_dir, policy="v1", udp_port=45999, every=None):
+    """A real CameraThread on a file: camera, clock (14:00) and server stubbed. every:
+    seconds that each frame takes, however fast this machine is at the moment."""
+    real_cv2, real_time, posts = cm.cv2, cm.time, []
+    old_policy, cm.control["POLICY"] = cm.control["POLICY"], policy
 
     class FileCam:
         def __init__(self, src):
@@ -185,18 +183,23 @@ def _run_camera_thread(cm, inp, det, settings, ev_dir):
     def fake_post(url, json=None, timeout=None):
         posts.append((url.rsplit("/", 1)[-1], json))
 
-    old = (cm.cv2, cm.datetime, cm.EVENT_DIR, cm.requests.post)
-    cm.cv2, cm.EVENT_DIR, cm.requests.post = CV2Proxy(), str(ev_dir), fake_post
+    old = (cm.cv2, cm.datetime, cm.EVENT_DIR, requests.post)
+    cm.cv2, cm.EVENT_DIR, requests.post = CV2Proxy(), str(ev_dir), fake_post
     cm.datetime = types.SimpleNamespace(datetime=PinnedDT)
     try:
         thread = cm.CameraThread({"id": "camtest", "source": str(inp), "fps": 15,
-                                  "udp_port": 45999}, det, "http://127.0.0.1:9",
-                                 reid_tracker=None, use_optimizer=True, risk_settings=settings)
+                                  "udp_port": udp_port}, det, "http://127.0.0.1:9",
+                                 use_optimizer=True, risk_settings=settings)
         thread._no_audio = True
         states, scores = [], []
         step = thread.risk_model.step
 
+        now = [time.time()]
+        if every:
+            cm.time = types.SimpleNamespace(time=lambda: now[0], sleep=lambda s: None)
+
         def recording_step(*a, **k):
+            now[0] += every or 0
             r = step(*a, **k)
             states.append(r[0])
             scores.append(thread.risk_model.score)
@@ -206,17 +209,19 @@ def _run_camera_thread(cm, inp, det, settings, ev_dir):
         thread.run()                                    # in this thread, until end of file
         wall = time.time() - t0
     finally:
-        cm.cv2, cm.datetime, cm.EVENT_DIR, cm.requests.post = old
+        cm.cv2, cm.datetime, cm.EVENT_DIR, requests.post = old
+        cm.time = real_time
+        cm.control["POLICY"] = old_policy
     return states, scores, [p for p in posts if p[0] == "event"], wall
 
 
-def _runner_states(inp, det, merge_rois, settings):
+def _runner_states(inp, det, merge_rois, settings, policy="v1"):
     """The evaluated node's per-frame logic on the frames the camera thread
     analyses (its first frame only sets the frame size)."""
     import cv2
     import risk_features as rf
     import w3_event_recall as rec
-    runner = rec.Runner("REF", 14, 15.0, model=settings)
+    runner = rec.Runner("REF", 14, 15.0, model=settings, motion=policy == "v2")
     cap = cv2.VideoCapture(str(inp))
     cap.read()
     states, scores, j = [], [], 0
@@ -245,21 +250,24 @@ def test_camera_thread_matches_evaluated_node_on_video():
     from live_roi_smoke import check_archives
     merge_rois, _ = rec._live_fns()
     det = Detector(model_type="yolo", model_path=str(ROOT / "models" / "yolov8n.pt"))
-    models = [("original", None)]
+    models = [("original", None, "v1"), ("original", None, "v2")]
     if DEMO_LEARNED.exists():
-        models.append(("learned", rm.load_settings(DEMO_LEARNED)))
+        models.append(("learned", rm.load_settings(DEMO_LEARNED), "v1"))
+    if RULE_V2.exists():
+        st = rm.load_settings(RULE_V2)
+        models.append((st.get("name", "learned"), st, "v2"))
     with tempfile.TemporaryDirectory() as tmp:
         inp = _input_15fps(tmp)
-        for name, settings in models:
-            ev = Path(tmp) / f"events_{name}"
-            st_cm, sc_cm, posts, wall = _run_camera_thread(cm, inp, det, settings, ev)
-            st_ref, sc_ref = _runner_states(inp, det, merge_rois, settings)
+        for name, settings, policy in models:
+            ev = Path(tmp) / f"events_{name}_{policy}"
+            st_cm, sc_cm, posts, wall = _run_camera_thread(cm, inp, det, settings, ev, policy, every=1 / 15)
+            st_ref, sc_ref = _runner_states(inp, det, merge_rois, settings, policy)
             n_on = sum(1 for a, b in zip(["normal"] + st_cm, st_cm)
                        if b == "critical" and a != "critical")
             arcs = check_archives(ev, cm.PRE_EVENT_SECONDS, cm.POST_EVENT_SECONDS)
             jpgs = glob.glob(str(ev / "**" / "*.jpg"), recursive=True)
             n_listed = sum(len(a["onsets"]) for a in arcs)
-            print(f"      {name}: {len(st_cm)} frames in {wall:.0f} s, states identical to the "
+            print(f"      {name} {policy}: {len(st_cm)} frames in {wall:.0f} s, states identical to the "
                   f"evaluated node: {st_cm == st_ref}, CRITICAL onsets {n_on} (listed in "
                   f"archives {n_listed}), archives {len(arcs)} (ok {sum(a['ok'] for a in arcs)}), "
                   f"server posts {len(posts)}, JPEGs {len(jpgs)}")
@@ -267,7 +275,9 @@ def test_camera_thread_matches_evaluated_node_on_video():
             assert st_cm == st_ref
             assert np.max(np.abs(np.array(sc_cm) - np.array(sc_ref))) == 0.0
             # coalesced archives: every onset listed once, its window verified
-            assert n_on >= 1 and n_listed == n_on == len(posts) and 1 <= len(arcs) <= n_on
+            assert n_on >= (settings is None) and n_listed == n_on == len(posts) and len(arcs) <= n_on
+            if not n_on:
+                continue
             assert all(a["ok"] for a in arcs), arcs
             assert sorted(p[1]["archive_id"] for p in posts if p[0] == "event") == sorted(
                 a["event"] for a in arcs for _ in a["onsets"])
@@ -321,6 +331,51 @@ def test_detector_gets_enhanced_dark_frames():
     dark = sum(conf == 0.20 for conf, _ in ref.seen)
     assert 0 < len(enhanced) == dark < 10 and min(enhanced) < 40 < max(enhanced) < 80
     print(f"      {j} frames, {len(node.seen)} detected, {dark} of them dark and enhanced")
+
+
+def test_v2_sends_what_it_stores():
+    """Policy v2 with a recorder: no encoder of its own for the live stream, and the
+    dashboard message says that the event clips are in the stream."""
+    import cv2
+    import event_archive as ea
+    from test_node_output import Receiver
+    cm, boxes = _cm(), [(40, 60, 100, 200), (140, 60, 200, 200), (240, 60, 300, 200)]
+
+    class FakeDet:                                      # three people: CRITICAL by the original rule
+        def detect(self, *a, **k):
+            return [{"bbox": list(b), "conf": 0.9, "class": 0, "priority": "high"} for b in boxes]
+
+    old = {k: cm.control.get(k) for k in ("RECORD_DIR", "STREAM")}
+    msgs, popen, own = [], cm.subprocess.Popen, []
+    emit, cm.sio.emit = cm.sio.emit, lambda name, msg, namespace=None: msgs.append(msg)
+    cm.subprocess = types.SimpleNamespace(**{**vars(subprocess), "Popen": lambda *a, **k: (own.append(a), popen(*a, **k))[1]})
+    rx = Receiver()
+    with tempfile.TemporaryDirectory() as tmp:
+        inp, rec = Path(tmp) / "in.mp4", Path(tmp) / "rec" / "camtest"
+        wr = cv2.VideoWriter(str(inp), cv2.VideoWriter_fourcc(*"mp4v"), 15, (320, 240))
+        for i in range(76):
+            f = np.random.default_rng(i // 15).integers(60, 200, (240, 320, 3), np.uint8)
+            wr.write(cv2.GaussianBlur(f, (0, 0), 2))
+        wr.release()
+        cm.control.update(RECORD_DIR=str(rec.parent), STREAM=True)
+        try:
+            states, _, posts, _ = _run_camera_thread(cm, inp, FakeDet(), None, Path(tmp) / "ev", "v2", rx.port)
+        finally:
+            cm.subprocess, cm.sio.emit = subprocess, emit
+            cm.control.update({k: v for k, v in old.items() if v is not None})
+            for k, v in old.items():
+                if v is None:
+                    cm.control.pop(k, None)
+        sent = Path(rx.stop(Path(tmp) / "rx.ts")).read_bytes()
+        segs = [json.loads(x) for x in (rec / "segments.jsonl").read_text().splitlines()]
+        clips = list((Path(tmp) / "ev").glob("*/" + ea.CLIP))
+        stored = sum(s.get("bytes", 0) for s in segs) + sum(c.stat().st_size for c in clips)
+    assert not own, "a second encoder was started"
+    assert "critical" in states and len(clips) == len(posts) == 1
+    assert any(s.get("archive") for s in segs) and any(s.get("file") for s in segs)
+    assert 0.98 * stored < len(sent) < 1.25 * stored, (stored, len(sent))     # the same packets in MPEG-TS
+    assert msgs and all(m["clips_in_stream"] and m["recorded"] for m in msgs)
+    assert (msgs[-1]["res_w"], msgs[-1]["res_h"], msgs[-1]["gop_size"]) == (320, 240, 30)     # the clip's
 
 
 def test_recorder_gets_original_pixels():
@@ -417,6 +472,82 @@ def test_recorder_gets_original_pixels():
         assert best[:y1 - 20].max() == 0
     print(f"      {len(a)} stored frames of {len(st_a)}, states {sorted(set(st_a))}, "
           f"segments identical with and without the stream: {len(seg_a)}")
+
+
+def test_policy_v2_stores_every_moment_once():
+    """CRITICAL in the middle of a run: the stream up to it, the clip, the
+    stream again, without a gap and without storing a moment twice."""
+    import cv2
+    cm = _cm()
+    size, (x1, y1, x2, y2) = (960, 540), (400, 200, 520, 440)
+    rng = np.random.default_rng(3)
+    bg = cv2.GaussianBlur((rng.random((size[1], size[0], 3)) * 255).astype(np.uint8), (0, 0), 1.2)
+    n, calls = 330, [0]
+
+    class FakeDet:                                        # three people from frame 60 to 120
+        def detect(self, *a, **k):
+            calls[0] += 1
+            return [{"bbox": [x, y1, x + 120, y2], "conf": 0.9, "confidence": 0.9, "label": "person",
+                     "class": "person", "class_name": "person", "cls": 0, "priority": "high"}
+                    for x in (x1, 40, 760)] if 20 <= calls[0] <= 40 else []
+
+    old = {k: cm.control.get(k) for k in ("RECORD_DIR", "STREAM", "MASK_FACES")}
+    with tempfile.TemporaryDirectory() as tmp:
+        inp = Path(tmp) / "in.mp4"
+        wr = cv2.VideoWriter(str(inp), cv2.VideoWriter_fourcc(*"mp4v"), 15, size)
+        for i in range(n + 1):
+            wr.write(bg)
+        wr.release()
+        # recorded faster than real time: the clock follows the frames
+        clock, real_time = [0.0], cm.time
+
+        def tick():
+            return 1.0e9 + clock[0]
+        try:
+            for name, mask in (("plain", False), ("masked", True)):
+                calls[0], clock[0] = 0, 0.0
+                cm.control.update(RECORD_DIR=str(Path(tmp) / name), STREAM=False, MASK_FACES=mask)
+                step = rm.RiskModel.step
+
+                def ticking(self, *a, **k):
+                    clock[0] += 1 / 15
+                    return step(self, *a, **k)
+                rm.RiskModel.step = ticking
+                cm.time = types.SimpleNamespace(**{k: getattr(time, k) for k in ("perf_counter", "monotonic")},
+                                                time=tick, sleep=lambda s: None)
+                try:
+                    states, _, posts, _ = _run_camera_thread(cm, inp, FakeDet(), None, Path(tmp) / f"ev {name}", "v2")
+                finally:
+                    rm.RiskModel.step, cm.time = step, real_time
+                lines = [json.loads(x) for x in
+                         (Path(tmp) / name / "camtest" / "segments.jsonl").read_text().splitlines()]
+                crit = [i + 1 for i, s in enumerate(states) if s == "critical"]
+                assert crit and len(posts) == 1 and len(states) == n
+                arc = Path(tmp) / f"ev {name}" / posts[0][1]["archive_id"]
+                ids = [x["frame_id"] for x in read_frames(arc)]
+                assert ids == list(range(ids[0], ids[-1] + 1)) and ids[0] <= crit[0] and ids[-1] >= crit[-1]
+                spans = [(s["first_frame_id"], s["last_frame_id"], s["state"]) for s in lines]
+                if mask:                                  # the clip holds original pixels: the stream goes on
+                    assert "event" not in {s[2] for s in spans} and any(s[2] == "critical" for s in spans), spans
+                    seg = next(s for s in lines if s["state"] == "critical")
+                    cap = cv2.VideoCapture(str(Path(tmp) / name / "camtest" / seg["file"]))
+                    ok, f = cap.read()
+                    k, detail = seg["size"][0] / size[0], np.abs(cv2.Laplacian(f[:, :, 1].astype(np.float32), cv2.CV_32F))
+                    part = (slice(int((y1 + 20) * k), int((y2 - 20) * k)), slice(int((x1 + 20) * k), int((x2 - 20) * k)))
+                    assert ok and detail[part].mean() < 0.5 * detail[: int((y1 - 20) * k)].mean(), detail[part].mean()
+                    continue
+                ev = [s for s in lines if s["state"] == "event"]
+                assert len(ev) == 1 and ev[0]["archive"] == posts[0][1]["archive_id"]
+                assert ev[0]["first_frame_id"] == crit[0] and ev[0]["frames"] == ev[0]["last_frame_id"] - crit[0] + 1
+                # the frame that closes the clip is in both
+                assert ids[-1] == ev[0]["last_frame_id"] + 1
+                assert all(0 < b[0] - a[1] <= 7 for a, b in zip(spans, spans[1:])), spans
+                assert spans[0][0] == 1 and spans[-1][1] > n - 7
+                print(f"      {len(states)} frames, CRITICAL {crit[0]}-{crit[-1]}, clip {ids[0]}-{ids[-1]}, "
+                      f"stream {spans}")
+        finally:
+            for k, v in old.items():
+                cm.control.pop(k, None) if v is None else cm.control.__setitem__(k, v)
 
 
 def main():

@@ -18,6 +18,8 @@ event instead. Per event directory:
   frames.jsonl   one line per encoded frame: k (index in the clip), part
                  (pre/post), frame_id, wall-clock t, ROIs, risk, and sig, the
                  frame's perceptual signature (perceptual_hash, task 4.7).
+                 With the fine signature (policy v2) it is packed when the
+                 event ends: frames.jsonl.gz (read_frames reads both).
   event.json     event metadata, encoder settings, frame counts, status:
                  "recording" while open, then "complete" or "failed".
   manifest.json  forensic_chain hash chain over the three files above,
@@ -32,6 +34,12 @@ Memory: queued frames stay referenced until encoded, so the worst case is
 the pre-buffer's frames plus the post frames not yet encoded (bounded by
 the 25 s window per open event).
 
+Encoder (2026-12-17): CRF 18 is recording policy v1. Policy v2 stores the
+event only here (hold_recorder pauses meanwhile) and at CRF 23; with "gpu" the
+graphics chip encodes (H.264 through VA-API, constant QP 23), which costs about
+a fifth more space at the same quality and a fraction of the time. If the chip
+refuses, the same frames go to x264 and later archives start there.
+
 Coalescing (2026-12-07, EvidenceRecorder): each onset used to get its own
 archive with a copy of the whole pre-event buffer and its own post window,
 so onsets less than 25 s apart stored and encoded the same frames two or
@@ -43,9 +51,11 @@ window across archives. Archived time is the union of the onsets' windows,
 not their sum (format video-v2; video-v1 archives verify as before).
 """
 
+import gzip
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -56,28 +66,100 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evaluation"))
 import perceptual_hash as ph  # noqa: E402
+from encoder_output import output_args  # noqa: E402
+from i420 import I420  # noqa: E402
 
 FORMAT = "video-v2"          # v2: coalesced (onsets, pre_ref, continues); v1: one onset
 ARCHIVE_ENCODER = {"codec": "libx264", "crf": 18, "preset": "veryfast", "gop_s": 2.0}
+ARCHIVE_ENCODERS = {                    # policy v2 (--archive-encoder)
+    "x264": {"codec": "libx264", "crf": 23, "preset": "veryfast", "gop_s": 2.0, "signature": ph.FINE},
+    "gpu": {"codec": "h264_vaapi", "qp": 23, "device": "/dev/dri/renderD128", "gop_s": 2.0,
+            "signature": ph.FINE},
+}
+REFEED = 30                             # frames kept until the first encoder has proved itself
 CLIP, FRAMES, EVENT = "archive.mp4", "frames.jsonl", "event.json"
+PACKED = FRAMES + ".gz"
+
+
+def _vaapi_env(enc):
+    """Environment for ffmpeg: Intel's current VA-API driver unless one is set
+    (the older one that libva may pick first cannot encode here)."""
+    if enc.get("codec") != "h264_vaapi" or "LIBVA_DRIVER_NAME" in os.environ:
+        return None
+    return dict(os.environ, LIBVA_DRIVER_NAME="iHD")
+
+
+def frames_file(ev_dir):
+    """Name of the archive's list of frames: plain while recording, then packed."""
+    return PACKED if not os.path.exists(os.path.join(ev_dir, FRAMES)) \
+        and os.path.exists(os.path.join(ev_dir, PACKED)) else FRAMES
+
+
+def read_frames(path):
+    """The lines of an archive (its directory) or of one frames.jsonl[.gz]."""
+    if os.path.isdir(path):
+        path = os.path.join(path, frames_file(path))
+    with open(path, "rb") as f:
+        packed = f.read(2) == b"\x1f\x8b"
+    with (gzip.open if packed else open)(path, "rt") as f:
+        return [json.loads(x) for x in f]
+
+
+def pack(src, dst):
+    """src, gzipped, as dst: no name and no time inside, so equal lines give equal files."""
+    with open(src, "rb") as f, open(dst + ".part", "wb") as g, \
+            gzip.GzipFile("", "wb", 9, g, mtime=0) as z:
+        z.write(f.read())
+    os.replace(dst + ".part", dst)
+
+
+def _finish(p):
+    try:
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    return p.wait()
+
+
+def stop_event():
+    """An Event that Ctrl+C and SIGTERM (stop.sh, a shutdown of the machine) set: a
+    node then ends its loop and finishes its files; an open clip has no manifest
+    before that. Not an exception: Python 3.12 takes a thread whose join() was
+    interrupted by one for finished. A second Ctrl+C ends the process at once."""
+    ev = threading.Event()
+
+    def stop(sig, _frame):
+        if sig == signal.SIGINT and ev.is_set():
+            raise KeyboardInterrupt
+        ev.set()
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    return ev
 
 
 class EventArchive:
     """One CRITICAL event: add() frames in order, close() once; the encode,
-    event.json and the hash-chain manifest finish in a background thread."""
+    event.json and the hash-chain manifest finish in a background thread.
+    send_to: URL that gets the clip's packets too (encoder_output)."""
 
-    def __init__(self, ev_dir, event, fps, size, encoder=None):
-        self.dir = ev_dir
+    def __init__(self, ev_dir, event, fps, size, encoder=None, send_to=None):
+        self.dir, self.send_to = ev_dir, send_to
         os.makedirs(ev_dir, exist_ok=True)
         self.event = dict(event)
         self.fps = float(fps)
         self.w, self.h = int(size[0]), int(size[1])
-        self.enc = dict(ARCHIVE_ENCODER, **(encoder or {}))
+        enc = dict(encoder or {})
+        self.signature = enc.pop("signature", ph.VERSION)
+        if self.signature != ph.VERSION:       # these archives hold I420 planes: even size
+            self.w, self.h = self.w - self.w % 2, self.h - self.h % 2
+        self.enc = enc if enc.get("codec") == "h264_vaapi" else dict(ARCHIVE_ENCODER, **enc)
+        self.fell_back = None                  # why the first encoder was given up
         self.status, self.error = "recording", None
         self.written = {"pre": 0, "post": 0}
         self.truncated = False
         self.encode_s = None
         self.manifest = None
+        self._i420 = self._planes = None
         self._closed = False
         self._q = queue.Queue()
         self._lock = threading.Lock()          # event.json: capture loop and worker
@@ -118,33 +200,77 @@ class EventArchive:
     def done(self):
         return not self._thread.is_alive()
 
+    def pending(self):
+        """Frames added and not yet taken by the encoder thread."""
+        return self._q.qsize()
+
     # ── worker ───────────────────────────────────────────────────────────────
     def _cmd(self, path):
         gop = max(1, int(round(self.enc["gop_s"] * self.fps)))
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
-               "-r", f"{self.fps:.6f}", "-i", "-", "-an",
-               "-c:v", self.enc["codec"], "-preset", str(self.enc["preset"]),
-               "-crf", str(self.enc["crf"]), "-g", str(gop), "-keyint_min", str(gop),
-               "-pix_fmt", "yuv420p",
-               # fragment at every keyframe and flush it to disk at once:
-               # without -flush_packets ffmpeg 6.1 holds all fragments in its
-               # output buffer until exit, so a crash would lose the event
-               "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-               "-flush_packets", "1"]
+        gpu = self.enc["codec"] == "h264_vaapi"
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if gpu:
+            cmd += ["-vaapi_device", self.enc["device"]]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24" if self.signature == ph.VERSION else "yuv420p",
+                "-s", f"{self.w}x{self.h}", "-r", f"{self.fps:.6f}", "-i", "-", "-an"]
+        if gpu:
+            cmd += ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "CQP",
+                    "-qp", str(self.enc["qp"]), "-g", str(gop)]
+        else:
+            cmd += ["-c:v", self.enc["codec"], "-preset", str(self.enc["preset"]),
+                    "-crf", str(self.enc["crf"]), "-g", str(gop), "-keyint_min", str(gop),
+                    "-pix_fmt", "yuv420p"]
+        # fragment at every keyframe and flush it to disk at once: without
+        # -flush_packets ffmpeg 6.1 holds all fragments in its output buffer
+        # until exit, so a crash would lose the event
         if self.enc["codec"] == "libx265":
             cmd += ["-x265-params", "log-level=error:open-gop=0"]
-        return cmd + [path]
+        return cmd + output_args(path, "+frag_keyframe+empty_moov+default_base_moof", self.send_to)
+
+    def _start(self):
+        # its own session: Ctrl+C in the node's terminal must not end it before its last frame
+        p = subprocess.Popen(self._cmd(os.path.join(self.dir, CLIP)), env=_vaapi_env(self.enc),
+                             stdin=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        err = []
+        drain = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+        drain.start()
+        return p, drain, err
+
+    def _retry_on_cpu(self, p, drain, err, first):
+        """The graphics chip refused the clip: the same frames go to x264."""
+        p.kill()
+        p.wait()
+        drain.join(5)
+        self.fell_back = b"".join(err).decode(errors="replace").strip()[-200:] or "encoder stopped"
+        print(f"[event-archive] {os.path.basename(self.dir)}: GPU encoder failed ({self.fell_back}); using x264")
+        self.enc = {k: v for k, v in dict(ARCHIVE_ENCODERS["x264"], gop_s=self.enc["gop_s"]).items()
+                    if k != "signature"}
+        p, drain, err = self._start()
+        for frame in first:
+            p.stdin.write(self._pixels(frame))
+        return p, drain, err
+
+    def _pixels(self, frame):
+        """The frame as the encoder reads it; with the fine signature its I420
+        planes, which the signature is taken from as well."""
+        if self.signature == ph.VERSION:
+            if frame.shape[1] != self.w or frame.shape[0] != self.h:
+                frame = cv2.resize(frame, (self.w, self.h), interpolation=cv2.INTER_AREA)
+            self._planes = frame
+        else:
+            if self._i420 is None:
+                self._i420 = I420(self.w, self.h)
+            self._planes = self._i420(frame)
+        return np.ascontiguousarray(self._planes).data
 
     def _run(self):
         t0 = time.time()
         got_end = False
-        err = []
+        # the first frames, while a GPU encoder can still be replaced
+        first = [] if self.enc["codec"] == "h264_vaapi" else None
+        signer = ph.Signer(self.signature)
         try:
-            p = subprocess.Popen(self._cmd(os.path.join(self.dir, CLIP)),
-                                 stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-            drain = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
-            drain.start()
+            p, drain, err = self._start()
             k = 0
             with open(os.path.join(self.dir, FRAMES), "w") as fj:
                 while True:
@@ -153,18 +279,32 @@ class EventArchive:
                         got_end = True
                         break
                     frame, part, meta = item
-                    if frame.shape[1] != self.w or frame.shape[0] != self.h:
-                        frame = cv2.resize(frame, (self.w, self.h), interpolation=cv2.INTER_AREA)
-                    p.stdin.write(frame.tobytes())
-                    fj.write(json.dumps({"k": k, "part": part, **meta,
-                                         "sig": ph.encode(ph.frame_signature(frame))}) + "\n")
+                    if first is not None:
+                        first.append(frame)
+                    try:
+                        p.stdin.write(self._pixels(frame))
+                        if first is not None and len(first) == REFEED:
+                            p.stdin.flush()
+                            first = None if p.poll() is None else first
+                    except BrokenPipeError:
+                        if first is None:
+                            raise
+                        p, drain, err = self._retry_on_cpu(p, drain, err, first)
+                        first = None
+                    fj.write(json.dumps({"k": k, "part": part, **meta, "sig": signer(self._planes)}) + "\n")
                     self.written[part] += 1
                     k += 1
-            p.stdin.close()
-            rc = p.wait()
+            rc = _finish(p)
+            if rc != 0 and first is not None:       # a clip shorter than REFEED frames
+                p, drain, err = self._retry_on_cpu(p, drain, err, first)
+                rc = _finish(p)
             drain.join(5)
             if rc != 0:
                 raise RuntimeError(f"ffmpeg rc={rc}: {b''.join(err).decode(errors='replace')[-300:]}")
+            if self.signature != ph.VERSION:
+                plain = os.path.join(self.dir, FRAMES)
+                pack(plain, os.path.join(self.dir, PACKED))
+                os.remove(plain)
             self.status = "complete"
         except Exception as e:          # never take the capture loop down
             self.status, self.error = "failed", str(e)
@@ -189,9 +329,10 @@ class EventArchive:
         with self._lock:
             doc = {"format": FORMAT, **self.event, "status": self.status,
                    "fps_nominal": self.fps, "size": [self.w, self.h],
-                   "encoder": self.enc, "frames": dict(self.written),
+                   "encoder": dict(self.enc, **({"fell_back": self.fell_back} if self.fell_back else {})),
+                   "frames": dict(self.written),
                    "post_truncated": self.truncated, "encode_s": self.encode_s,
-                   "error": self.error, "signature": ph.VERSION, "files": [CLIP, FRAMES, EVENT]}
+                   "error": self.error, "signature": self.signature, "files": [CLIP, frames_file(self.dir), EVENT]}
             doc = json.loads(json.dumps(doc))          # a snapshot (onsets may grow)
             tmp = os.path.join(self.dir, EVENT + ".part")
             with open(tmp, "w") as f:
@@ -211,13 +352,19 @@ class EvidenceRecorder:
     continues in a new one that references it ("continues"), so manifests
     are never held back for long. Every onset keeps its own event id; the
     archived time is the union of the onsets' [t - pre_s, t + post_s]
-    windows. The capture loop calls onset() at a CRITICAL onset, then
-    frame() with every analysed frame, close() at shutdown."""
+    windows, and of the time the state is CRITICAL if the caller says so.
+    `private` set while an archive that is being sent is open also closes it. The
+    capture loop calls onset() at a CRITICAL onset, then frame() with every
+    analysed frame, close() at shutdown."""
 
-    def __init__(self, root, camera_id, pre_s, post_s, fps, encoder=None, max_s=300.0):
-        self.root, self.camera_id = root, camera_id
+    def __init__(self, root, camera_id, pre_s, post_s, fps, encoder=None, max_s=300.0, max_wait_s=None,
+                 send_to=None):
+        self.root, self.camera_id, self.send_to = root, camera_id, send_to
         self.pre_s, self.post_s, self.fps = float(pre_s), float(post_s), float(fps)
         self.encoder, self.max_s = encoder, float(max_s)
+        self.max_wait_s = max_wait_s        # policy v2: bound of the backlog, see _throttle
+        self.held_s = 0.0                   # time the capture loop waited for the encoder
+        self.private = False     # set by the node: clips hold the original pixels, so none is sent then
         self.cur = None          # the open archive: arc, id, base, part, until, t0, size
         self.held = []           # recent archives' frame-id ranges: [id, first, last]
         self.archives = []       # EventArchive objects whose encode may still run
@@ -225,6 +372,16 @@ class EvidenceRecorder:
     @property
     def open_id(self):
         return self.cur["id"] if self.cur else None
+
+    @property
+    def recording(self):
+        """Id of the open archive while its encoder works, else None: what the
+        stored stream may leave out (hold_recorder). Also None for an archive that
+        is kept back from the live stream."""
+        arc = self.cur["arc"] if self.cur else None
+        if arc is None or arc.status != "recording" or (self.send_to and not arc.send_to):
+            return None
+        return self.cur["id"]
 
     def onset(self, event, pre_buffer, size, now_t):
         """event: the onset record (event_id, onset_frame_id, onset_t, ...);
@@ -255,24 +412,41 @@ class EvidenceRecorder:
             self._add(e["frame"], {k: v for k, v in e.items() if k != "frame"}, "pre")
         return self.cur["id"]
 
-    def frame(self, frame, meta, now_t):
+    def frame(self, frame, meta, now_t, critical=False):
         """Every analysed frame (after onset() for an onset frame): recorded
-        while an archive is open; the archive closes when its window ends."""
+        while an archive is open; the archive closes when its window ends, not
+        before the state has left CRITICAL (critical=False)."""
         cur = self.cur
         if cur is None:
             return
-        if now_t - cur["t0"] >= self.max_s and now_t < cur["until"]:
+        if (now_t - cur["t0"] >= self.max_s and (now_t < cur["until"] or critical)) \
+                or (self.private and cur["arc"].send_to):
             cur["arc"].close()
             carry = {k: cur["arc"].event[k] for k in ("risk_model",) if k in cur["arc"].event}
             self._open(f"{cur['base']}_part{cur['part'] + 1}", cur["base"], cur["part"] + 1,
                        {"event_id": None, **carry}, cur["size"], now_t, cur["until"],
                        continues=cur["id"])
         self._add(frame, meta, "post")
-        if now_t >= self.cur["until"]:
+        self._throttle()
+        if now_t >= self.cur["until"] and not critical:
             self.cur["arc"].close()
             print(f"[evidence] window complete: {self.cur['id']} "
                   f"({len(self.cur['arc'].event.get('onsets', []))} onset(s), encoding in background)")
             self.cur = None
+
+    def _throttle(self):
+        """An archive that stays open through a long event must not fill the
+        memory when its encoder is slower than the camera: with more than the
+        pre-event buffer and max_wait_s of frames waiting, the capture loop
+        waits as well. No frame is lost; the loop runs at the encoder's rate."""
+        if self.max_wait_s is None:
+            return
+        limit = int((self.pre_s + self.max_wait_s) * self.fps)
+        t0 = time.monotonic()
+        while sum(a.pending() for a in self.archives if a.status == "recording") > limit:
+            time.sleep(0.01)
+            self.held_s += time.monotonic() - t0
+            t0 = time.monotonic()
 
     def close(self, truncated=True):
         """Shutdown: close the open archive (its window cut short)."""
@@ -289,8 +463,10 @@ class EvidenceRecorder:
                    pre_seconds=self.pre_s, post_seconds=self.post_s, max_seconds=self.max_s,
                    onsets=[event] if event.get("event_id") else [],
                    pre_ref=pre_ref or [], continues=continues)
+        if any(a.fell_back or (a.status == "failed" and a.enc["codec"] == "h264_vaapi") for a in self.archives):
+            self.encoder = ARCHIVE_ENCODERS["x264"]     # do not try the GPU again
         arc = EventArchive(os.path.join(self.root, arc_id), doc, fps=self.fps, size=size,
-                           encoder=self.encoder)
+                           encoder=self.encoder, send_to=None if self.private else self.send_to)
         self.archives = [a for a in self.archives if not a.done] + [arc]
         self.cur = {"arc": arc, "id": arc_id, "base": base, "part": part, "until": until,
                     "t0": now_t, "size": size}
@@ -381,7 +557,7 @@ def verify_onset(root, event_id, slack_frames=2, slack_s=0.5, margin_s=5.0):
         if ev.get("camera_id") != cam:
             continue
         try:
-            lines = [json.loads(l) for l in open(os.path.join(ad, FRAMES))]
+            lines = read_frames(ad)
         except OSError:
             continue
         for l in lines:
@@ -421,7 +597,7 @@ def verify_archive(ev_dir):
     rep = dict(rep, chain_ok=ok)
     try:
         ev = json.load(open(os.path.join(ev_dir, EVENT)))
-        lines = [json.loads(l) for l in open(os.path.join(ev_dir, FRAMES))]
+        lines = read_frames(ev_dir)
         cap = cv2.VideoCapture(os.path.join(ev_dir, CLIP))
         n = 0
         while cap.read()[0]:
@@ -449,9 +625,10 @@ CONTENT_RULE = {"tau": 20.0, "k_grad": 0.0, "gain_tol": 0.2, "offset_tol": 25.0,
                 "align_scale": 20.0, "align_cap": 4.0, "gap": 2.5, "band": 60}
 
 
-def decode_frames(path):
-    """BGR frames of a clip, decoded by the system ffmpeg (any codec it
-    supports; OpenCV's bundled decoder returned no frames for AV1 here)."""
+def decode_frames(path, planes=False):
+    """BGR frames of a clip (planes=True: its I420 planes, at an even size),
+    decoded by the system ffmpeg (any codec it supports; OpenCV's bundled
+    decoder returned no frames for AV1 here)."""
     probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                             "-show_entries", "stream=width,height", "-of", "json", str(path)],
                            capture_output=True, text=True)
@@ -459,24 +636,31 @@ def decode_frames(path):
     w, h = st.get("width"), st.get("height")
     if not w or not h:
         return
-    p = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
-                          "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+    if planes:
+        w, h = w - w % 2, h - h % 2
+    p = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-map", "0:v:0",
+                          *(["-vf", f"scale={w}:{h}"] if planes else []),
+                          "-f", "rawvideo", "-pix_fmt", "yuv420p" if planes else "bgr24", "-"],
                          stdout=subprocess.PIPE)
-    size = w * h * 3
+    shape = (h * 3 // 2, w) if planes else (h, w, 3)
+    size = int(np.prod(shape))
     try:
         while True:
             buf = p.stdout.read(size)
             if len(buf) < size:
                 break
-            yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+            yield np.frombuffer(buf, np.uint8).reshape(shape)
     finally:
         p.stdout.close()
         p.wait()
 
 
-def decode_signatures(path):
+def decode_signatures(path, version=ph.VERSION):
     """Perceptual signature of every decodable frame of a clip."""
-    return [ph.frame_signature(f) for f in decode_frames(path)]
+    if version == ph.VERSION:
+        return [ph.frame_signature(f) for f in decode_frames(path)]
+    sigs = [ph.fine_signature(f) for f in decode_frames(path, planes=True)]
+    return np.stack(sigs) if sigs else np.zeros((0, sum(g * g for g in ph.FINE_CELLS.values())), np.uint8)
 
 
 def align_signatures(rec, obs, rule=None):
@@ -566,14 +750,33 @@ def content_report(rec, obs, rule=None):
             "intact": not (deleted or inserted or altered or adjusted)}
 
 
+def fine_content_report(rec, obs, rule=None):
+    """content_report for yuv-64-v2 signatures (perceptual_hash.fine_report):
+    the frames are aligned on their 32 x 32 luma, then every matched frame is
+    judged cell by cell against what honest copies do there."""
+    rule = rule or ph.load_fine_rule()
+    if len(obs):
+        pairs, deleted, inserted = align_signatures(list(ph.coarse_luma(rec)), list(ph.coarse_luma(obs)),
+                                                    rule.get("align"))
+    else:
+        pairs, deleted, inserted = [], list(range(len(rec))), []
+    altered, adjusted, worst = ph.fine_report(rec, obs, pairs, rule)
+    return {"recorded": len(rec), "observed": len(obs), "matched": len(pairs),
+            "deleted": _ranges(deleted), "inserted": _ranges(inserted),
+            "altered": altered, "globally_adjusted": adjusted, "max_over_limit": round(worst, 2),
+            "intact": not (deleted or inserted or altered or adjusted)}
+
+
 def verify_content(ev_dir, clip=None, overrides=None, rule=None, always_content=False):
     """Two-tier verification of an event archive.
       exact tier     every file against manifest.json (forensic_chain.verify_files);
                      `clip` = a presented copy checked in place of archive.mp4,
                      `overrides` = other files checked in place of listed ones
       content tier   the clip's frames against the authenticated per-frame
-                     signatures in frames.jsonl (only usable when frames.jsonl
-                     itself is authentic)
+                     signatures in frames.jsonl[.gz] (only usable when that
+                     file itself is authentic)
+    The kind of signature (perceptual_hash) is the one event.json names;
+    `rule` replaces its decision rule.
     Verdict: "exact" (bit-exact), "content_intact" (re-encoded / rescaled /
     globally adjusted within tolerance, nothing else changed), "tampered"
     (metadata changed, or frames altered, missing or added; localised), or
@@ -582,6 +785,7 @@ def verify_content(ev_dir, clip=None, overrides=None, rule=None, always_content=
     overrides = dict(overrides or {})
     if clip:
         overrides[CLIP] = clip
+    frames = frames_file(ev_dir)
     ex = verify_files(ev_dir, overrides)
     rep = {"exact": ex}
     if ex["manifest"] != "consistent" or not ex["files"]:
@@ -589,17 +793,18 @@ def verify_content(ev_dir, clip=None, overrides=None, rule=None, always_content=
     meta_bad = [f for f, s in ex["files"].items() if f != CLIP and s != "ok"]
     if not meta_bad and ex["files"].get(CLIP) == "ok" and not always_content:
         return dict(rep, verdict="exact")
-    if ex["files"].get(FRAMES) != "ok":
-        return dict(rep, verdict="tampered", reason=f"{FRAMES} not authentic: {meta_bad}")
-    with open(overrides.get(FRAMES, os.path.join(ev_dir, FRAMES))) as f:
-        lines = [json.loads(l) for l in f]
+    if ex["files"].get(frames) != "ok":
+        return dict(rep, verdict="tampered", reason=f"{frames} not authentic: {meta_bad}")
+    lines = read_frames(overrides.get(frames, os.path.join(ev_dir, frames)))
     if not lines or any("sig" not in l for l in lines):
         verdict = "tampered" if meta_bad else (
             "exact" if ex["files"].get(CLIP) == "ok" else "unverifiable")
         return dict(rep, verdict=verdict, reason="no perceptual signatures recorded")
-    rec = [ph.decode(l["sig"]) for l in lines]
-    obs = decode_signatures(overrides.get(CLIP, os.path.join(ev_dir, CLIP)))
-    content = content_report(rec, obs, rule)
+    with open(os.path.join(ev_dir, EVENT)) as f:
+        version = json.load(f).get("signature", ph.VERSION)
+    rec = ph.recorded([l["sig"] for l in lines], version)
+    obs = decode_signatures(overrides.get(CLIP, os.path.join(ev_dir, CLIP)), version)
+    content = (content_report if version == ph.VERSION else fine_content_report)(rec, obs, rule)
     rep["content"] = content
     if meta_bad:
         return dict(rep, verdict="tampered", reason=f"metadata changed: {meta_bad}")

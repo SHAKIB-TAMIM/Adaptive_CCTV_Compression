@@ -20,19 +20,26 @@ import argparse
 import sys
 import os
 import subprocess
+import threading
 import yaml
 import datetime
 import collections
 import json
 from detector import LOW_LIGHT_MEAN, Detector, low_light_enhance
 from temporal_policy import (  # W3: risk-state temporal adaptation
-    STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
+    DEFAULT_POLICY, POLICIES, STATE_NORMAL, STATE_ALERT, STATE_CRITICAL,
     RISK_NORMAL_THRESHOLD, RISK_ALERT_THRESHOLD, RISK_CRITICAL_EXIT_THRESHOLD,
-    HYSTERESIS_FRAMES, LoopPacer, StateFrameDecimator, TimeWindowBuffer,
+    HYSTERESIS_FRAMES, LoopPacer, StateFrameDecimator, StorageState, TimeWindowBuffer,
     state_output_fps, state_gop, STATE_WIDTH, state_size as policy_state_size)
 # Risk score + state machine (original, or calibrated with --risk-model).
 # risk_score stays importable from here for the evaluation scripts.
-from risk_model import RiskModel, risk_score  # noqa: F401
+from risk_model import RiskModel, risk_score, settings_for, small_size  # noqa: F401
+from camera_source import CameraSource
+from encoder_output import udp_url
+from hold_recorder import MAX_WAIT_S, HoldRecorder
+from motion_regions import MotionRegions
+from preview import preview_b64
+from server_link import ServerLink
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from evaluation.rate_allocator import RateAllocator, RegionOfInterest
 
@@ -116,6 +123,8 @@ control = {
     "BITRATE": 2000,     # kbps
     "PREVIEW_EVERY_N": 1,  # dashboard preview on every N-th analysed frame
     "DETECTOR": "yolo",    # yolo (PyTorch, as evaluated) or yolo-onnx (ONNX Runtime)
+    "POLICY": DEFAULT_POLICY,  # how the states are stored (temporal_policy.POLICIES; --policy)
+    "ARCHIVE_ENCODER": None,   # event clips: a dict as event_archive.ARCHIVE_ENCODERS; None = the policy's
     "STREAM": True,        # False (--no-stream): record only; no UDP stream, rate allocator
                            # or composed frame (the prototype's pixel-domain path)
 }
@@ -146,7 +155,7 @@ BITRATE_RESTART_MIN_S = 2.0    # ... and at most once per 2 s
 _encoder_restart = {}          # {"requested": True} set by the dashboard handler
 
 # Directory where event archives are stored
-EVENT_DIR = os.path.join(os.path.dirname(__file__), "..", "server", "events")
+EVENT_DIR = os.environ.get("CCTV_EVENT_DIR") or os.path.join(os.path.dirname(__file__), "..", "server", "events")
 
 class CodecManager:
     GOP_CONFIG = {
@@ -378,29 +387,6 @@ def on_control(msg):
     except Exception as e:
         print("[control] parse error:", e)
 
-def post_motion(server_base, experiment_id, frame_id, motion_percent, rois, camera_id="camera_0"):
-    url = server_base.rstrip('/') + "/motion"
-    payload = {
-        "camera_id": camera_id,
-        "experiment_id": experiment_id,
-        "frame_id": frame_id,
-        "motion_percent": round(float(motion_percent), 4),
-        "rois": [{"bbox": r} for r in rois]
-    }
-    try:
-        requests.post(url, json=payload, timeout=2)
-    except:
-        pass
-
-def post_event_to_server(server_base, event_data):
-    """Notify server of a surveillance state-change event (alert/critical)."""
-    url = server_base.rstrip('/') + "/event"
-    try:
-        requests.post(url, json=event_data, timeout=3)
-        print(f"[event] camera={event_data.get('camera_id','?')} posted: {event_data.get('event_id')} risk={event_data.get('risk'):.3f}")
-    except Exception as e:
-        print(f"[event] post error: {e}")
-
 def post_sample_to_server(server_base, experiment_id, frame_id, orig_img, recon_img, rois, meta, camera_id="camera_0"):
     url = server_base.rstrip('/') + "/sample"
     try:
@@ -526,7 +512,9 @@ def merge_rois(existing, new_detections, ttl):
 # risk_score moved to risk_model.py (imported above, unchanged).
 
 
-def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera_0", udp_port=1234, use_optimizer=True):
+def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera_0", udp_port=1234, use_optimizer=True,
+         stop=None):
+    stop = stop or threading.Event()        # set: finish the files and return (event_archive.stop_event)
     control['CAMERA_ID'] = camera_id
     control['UDP_PORT'] = udp_port
     if config_path and os.path.exists(config_path):
@@ -543,7 +531,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     target_fps = ecfg['base_fps']
         print(f"[config] Loaded configuration from {config_path}")
 
-    while True:
+    while not stop.is_set():
         try:
             sio.connect(server_url, namespaces=[NAMESPACE])
             break
@@ -559,15 +547,10 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         print(f"Error loading detector: {e}")
         return
 
-    try:
-        cam_source_int = int(cam_source)
-    except ValueError:
-        cam_source_int = None
-    cam_actual = cam_source_int if cam_source_int is not None else cam_source
-    cap = cv2.VideoCapture(cam_actual)
-    if not cap.isOpened():
-        print(f"[camera] cannot open camera source: {cam_source}")
-        return
+    cap = CameraSource(cam_source, lambda src: cv2.VideoCapture(src), camera_id)
+    if not cap.is_open():
+        print(f"[camera] cannot open camera source: {cam_source}"
+              + (" (it is tried again until it answers)" if cap.live else ""))
 
     frame_id = 0
     last_codec = control['CODEC']
@@ -578,8 +561,9 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
 
     # ── Risk / Event State Machine ──
     surveillance_state   = STATE_NORMAL
-    # original model unless a calibrated settings file is given (--risk-model)
-    risk_model           = RiskModel.load(control.get('RISK_MODEL'), fps=target_fps)
+    # the named settings file, else the policy's own rule (--risk-model)
+    risk_model           = RiskModel(settings_for(control.get('RISK_MODEL'), control.get('POLICY', DEFAULT_POLICY),
+                                                  target_fps), fps=target_fps)
     print(f"[risk-model] {risk_model.describe()}")
     # W3: time-bounded, full-rate pre-event buffer (independent of the
     # stored frame rate); frame cap = 2x nominal as a memory guard.
@@ -593,14 +577,20 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     # (event_archive.py) instead of per-frame JPEGs in the loop. Onsets whose
     # windows overlap share one archive (coalesced, 2026-12-07); a re-trigger
     # inside an open window extends it instead of truncating anything.
-    from event_archive import EvidenceRecorder
-    evidence = EvidenceRecorder(EVENT_DIR, camera_id, PRE_EVENT_SECONDS, POST_EVENT_SECONDS,
-                                target_fps, encoder=control.get('ARCHIVE_ENCODER'))
+    from event_archive import ARCHIVE_ENCODERS, EvidenceRecorder, stop_event
+    policy = control.get('POLICY') or DEFAULT_POLICY
+    hold = POLICIES[policy]["recorder"] == "hold"
+    # policy v2: what moves in the picture, for the state and the recorder
+    motion = MotionRegions(target_fps) if hold else None
+    # the live stream follows the state as the recorder does: up at once, down only
+    # after the policy's linger_s, or a flickering state restarts the encoder each time
+    stream_linger, stream_state = StorageState(POLICIES[policy]["linger_s"]), STATE_NORMAL
 
     # Read first frame to get dimensions
-    ret, frame = cap.read()
-    if not ret:
+    frame = cap.first(lambda: not stop.is_set())
+    if frame is None:
         print("Failed to read from camera")
+        cap.release()
         return
 
     h, w = frame.shape[:2]
@@ -608,15 +598,29 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
     codec_manager.current_bitrate = control['BITRATE']
     codec_manager.current_udp_port = udp_port
     stream = bool(control.get('STREAM', True))
+    # policy v2 with a recorder: sent is what is stored, so no second encoder
+    send_to = udp_url(udp_port) if stream and hold and control.get('RECORD_DIR') else None
+    stream = stream and not send_to
     codec_manager.enabled = stream
     codec_manager.apply_state(STATE_NORMAL, target_fps, src_size=(w, h))
-    # 2.6: optional encoder-native ROI recording of the stored stream
+    evidence = EvidenceRecorder(EVENT_DIR, camera_id, PRE_EVENT_SECONDS, POST_EVENT_SECONDS, target_fps,
+                                encoder=control.get('ARCHIVE_ENCODER')
+                                or (ARCHIVE_ENCODERS["x264"] if hold else None),
+                                max_wait_s=MAX_WAIT_S if hold else None, send_to=send_to)
+    link = ServerLink(server_url)       # posts must not hold the loop
+    # 2.6: optional recording of the stored stream. Policy v2: still areas held,
+    # events stored once (hold_recorder); v1: encoder-native ROI segments
     recorder = None
     if control.get('RECORD_DIR'):
-        from roi_recorder import RoiSegmentRecorder
-        recorder = RoiSegmentRecorder(os.path.join(control['RECORD_DIR'], camera_id))
-        recorder.set_state(STATE_NORMAL, codec_manager.current_w, codec_manager.current_h,
-                           codec_manager.current_fps, codec_manager.current_gop)
+        rec_dir = os.path.join(control['RECORD_DIR'], camera_id)
+        if hold:
+            recorder = HoldRecorder(rec_dir, target_fps, (w, h), policy, send_to=send_to,
+                                    keep_gb=control.get('KEEP_GB'))
+        else:
+            from roi_recorder import RoiSegmentRecorder
+            recorder = RoiSegmentRecorder(rec_dir)
+            recorder.set_state(STATE_NORMAL, codec_manager.current_w, codec_manager.current_h,
+                               codec_manager.current_fps, codec_manager.current_gop)
 
     optimizer = AdaptiveRateAllocator(
         total_budget_kbps=control['BITRATE'],
@@ -624,12 +628,13 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         resolution=(w, h),
     )
 
+    private_t = float("-inf")        # last frame in a privacy mode
     pacer = LoopPacer(target_fps, sleep=lambda s: time.sleep(s))
     try:
         rois = []
-        while True:
-            ret, frame = cap.read()
-            if not ret or frame is None:
+        while not stop.is_set():
+            frame = cap.read()
+            if frame is None:
                 time.sleep(0.05)
                 continue
 
@@ -719,8 +724,16 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # Score + state transition (risk_model; original = risk_score +
             # RiskStateMachine with hysteresis, as before)
             hour_now = datetime.datetime.now().hour
+            # Policy v2: an object that travels without a detection, or a camera
+            # that moves itself, is worth the full frame rate: at least ALERT
+            small, moving = None, False
+            if motion is not None:
+                small = cv2.resize(frame_gray, small_size(w, h), interpolation=cv2.INTER_AREA)
+                motion.update(frame_gray, rois, small)
+                moving = bool(motion.movers) or motion.view.moving
             surveillance_state, prev_state = risk_model.step(
-                rois, motion_area_frac, hour_now, scene_change_score, frame_gray)
+                rois, motion_area_frac, hour_now, scene_change_score, frame_gray,
+                moving=moving, small=small)
             risk = risk_model.risk
             now_t = time.time()
 
@@ -747,25 +760,37 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                 eff_roi_quality = profile["ROI_QUALITY"] if profile["ROI_QUALITY"] is not None else control['ROI_QUALITY']
 
             # ── Adaptive GOP, resolution & stored frame rate on transition ──
-            # One encoder restart per state change, at the new state's bitrate.
-            if surveillance_state != prev_state:
+            # One encoder restart per change of the streamed state, at its bitrate.
+            lingering = stream_linger.step(surveillance_state, now_t)
+            if lingering != stream_state:
+                stream_state = lingering
                 codec_manager.current_bitrate = control['BITRATE']
-                codec_manager.apply_state(surveillance_state, target_fps)
+                codec_manager.apply_state(stream_state, target_fps)
                 last_bitrate, last_restart = control['BITRATE'], time.monotonic()
-                if recorder:
-                    recorder.set_state(surveillance_state, codec_manager.current_w,
+                if recorder and not hold:
+                    recorder.set_state(stream_state, codec_manager.current_w,
                                        codec_manager.current_h, codec_manager.current_fps,
                                        codec_manager.current_gop)
 
-            # One copy of the original frame per loop, shared by the
-            # pre-event buffer and any open event archive (never modified).
-            frame_keep = frame.copy()
+            # The original frame is shared by the pre-event buffer, any open event
+            # archive and the recorder: from here on nothing may write to it.
+            frame.flags.writeable = False
+            frame_keep = frame
             frame_meta = {"frame_id": frame_id, "t": now_t,
                           "rois": [{"bbox": list(r["bbox"]), "priority": r.get("priority")}
                                    for r in rois],
                           "risk": round(risk, 4)}
             if risk_model.name != "original":
                 frame_meta["score"] = round(risk_model.score, 4)   # CRITICAL score
+            if moving:
+                frame_meta["moving"] = True
+
+            # Clips hold the original pixels: they are stored, but not sent in a privacy
+            # mode, nor while the pre-event buffer still has frames from one
+            private = control['PRIVACY_BLUR'] or control['ETHICAL_MODE'] or control['MASK_FACES']
+            if private:
+                private_t = now_t
+            evidence.private = now_t - private_t <= PRE_EVENT_SECONDS
 
             # Trigger actions on transition into CRITICAL
             if prev_state != STATE_CRITICAL and surveillance_state == STATE_CRITICAL:
@@ -786,28 +811,29 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     pre_event_buffer, (w, h), now_t)
 
                 # Notify server
-                post_event_to_server(server_url, {
+                link.post("/event", {
                     "camera_id": camera_id,
                     "event_id": event_id,
+                    "t": now_t,
                     "archive_id": archive_id,
-                    "risk": round(risk, 4),
+                    "risk": round(risk_model.alarm_score, 4),
                     "state": STATE_CRITICAL,
                     "frame_id": frame_id,
                     "hour": hour_now,
                     "num_rois": len(rois),
                     "rois": [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois]
-                })
+                }, keep=True)
 
             # Post-event frames go to the open evidence archive (time-based
             # window, every analysed frame - not subject to storage
             # decimation). Closing a window only signals the encoder; the
             # clip, event.json and the U6 tamper-evident manifest (not a
             # lossless/admissibility proof) finish in the background.
-            evidence.frame(frame_keep, frame_meta, now_t)
+            evidence.frame(frame_keep, frame_meta, now_t,
+                           critical=hold and surveillance_state == STATE_CRITICAL)
 
             # ── Compose frame with effective parameters ──
             # (only the UDP stream and the privacy modes need it)
-            private = control['PRIVACY_BLUR'] or control['ETHICAL_MODE'] or control['MASK_FACES']
             if stream or private:
                 recon_frame = reconstruct_background_with_rois(
                     frame, rois, eff_bg_scale,
@@ -817,7 +843,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                 recon_frame = frame
 
             # W3: stored stream is decimated per state; analysis is not.
-            if storage_decimator.keep(surveillance_state):
+            if storage_decimator.keep(stream_state):
                 if stream:
                     # Resize to the state's resolution, then push to the H.265 UDP stream
                     out_w = codec_manager.current_w or w
@@ -827,9 +853,15 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     else:
                         out_frame = recon_frame
                     codec_manager.write(out_frame.tobytes())
-                if recorder:
+                if recorder and not hold:
                     # original pixels: region quality is the encoder's job
                     recorder.record(recon_frame if private else frame, rois)
+            if recorder and hold:
+                # rate and size are the recorder's decision. Clips hold the original
+                # pixels, so in a privacy mode the masked stream goes on beside them
+                recorder.frame(surveillance_state, recon_frame if private else frame_keep,
+                               rois, now_t, frame_id, motion.mask, motion.whole,
+                               clip=None if private else evidence.recording)
 
             # Maintain rolling pre-event buffer (original full-res frames,
             # every analysed frame, bounded by PRE_EVENT_SECONDS)
@@ -838,23 +870,12 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
             # ── Dashboard preview with ROI boxes + risk overlay, on every
             # PREVIEW_EVERY_N-th analysed frame (default 1; dashboard only) ──
             if frame_id % max(1, int(control.get('PREVIEW_EVERY_N', 1))) == 0:
-                vis_frame = recon_frame.copy()
-                for r in rois:
-                    x1, y1, x2, y2 = r["bbox"]
-                    color = (0, 0, 255) if r.get("priority") == "high" else (0, 255, 0)
-                    cv2.rectangle(vis_frame, (x1, y1), (x2, y2), color, 2)
-                    cv2.putText(vis_frame, r.get("priority", "ROI"), (x1, y1 - 5),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-                # State badge burned into preview
-                badge_color = {STATE_NORMAL: (0,180,0), STATE_ALERT: (0,165,255), STATE_CRITICAL: (0,0,220)}
-                cv2.rectangle(vis_frame, (8, 8), (180, 34), badge_color[surveillance_state], -1)
-                cv2.putText(vis_frame, f"{surveillance_state.upper()}  risk={risk:.2f}",
-                            (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-
-                prev_w  = max(w * 3 // 4, 640)
-                prev_h  = max(h * 3 // 4, 480)
-                vis_b64 = jpeg_encode_b64(cv2.resize(vis_frame, (prev_w, prev_h)), quality=82)
+                vis_b64 = preview_b64(recon_frame, rois, surveillance_state, risk_model.alarm_score)
+                if recorder and hold:
+                    res_w, res_h, gop = (w, h, 2 * target_fps) if recorder.archive \
+                        else recorder.format(recorder.state or STATE_NORMAL)
+                else:
+                    res_w, res_h, gop = codec_manager.current_w, codec_manager.current_h, codec_manager.current_gop
 
                 msg = {
                     "camera_id": camera_id,
@@ -864,13 +885,16 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
                     "orig_w":    w,
                     "orig_h":    h,
                     "vis_frame": vis_b64,
-                    "rois":      [{"bbox": r["bbox"], "priority": r.get("priority"),
-                                   "track_id": r.get("track_id"), "reid_conf": r.get("reid_conf")} for r in rois],
-                    "risk":      round(risk, 4),
+                    "rois":      [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois],
+                    "risk": round(risk_model.alarm_score, 4),      # the number that decides the alarm
+                    "alarm_at": round(risk_model.threshold, 4),
                     "state":     surveillance_state,
-                    "gop_size":  codec_manager.current_gop,
-                    "res_w":     codec_manager.current_w,
-                    "res_h":     codec_manager.current_h,
+                    "gop_size":  gop,
+                    "res_w":     res_w,
+                    "res_h":     res_h,
+                    "clips_in_stream": bool(send_to) and not private,   # the server must not count them again
+                    "fixed_quality": bool(send_to),     # the dashboard's quality settings do not apply
+                    "recorded": recorder is not None,    # the server need not save previews
                 }
                 try:
                     sio.emit('frame', msg, namespace=NAMESPACE)
@@ -879,25 +903,16 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
 
             # Post heatmap data periodically (every 5 frames for smoother heatmap)
             if frame_id % 5 == 0:
-                try:
-                    # Send up to 50 ROIs for better heatmap coverage
-                    hm_rois = [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois[:50]] if rois else []
-                    if hm_rois or frame_id % 15 == 0:  # Always keep alive every 15 frames
-                        requests.post(server_url.rstrip('/') + "/heatmap", json={
-                            "camera_id": camera_id,
-                            "rois": hm_rois,
-                            "orig_w": w, "orig_h": h,
-                        }, timeout=1)
-                except Exception:
-                    pass
+                # Send up to 50 ROIs for better heatmap coverage
+                hm_rois = [{"bbox": r["bbox"], "priority": r.get("priority")} for r in rois[:50]] if rois else []
+                if hm_rois or frame_id % 15 == 0:  # Always keep alive every 15 frames
+                    link.post("/heatmap", {"camera_id": camera_id, "rois": hm_rois, "orig_w": w, "orig_h": h})
 
             # Post motion log periodically
             if len(rois) > 0 and frame_id % max(1, int(control['DETECT_EVERY_N'])) == 0:
-                try:
-                    post_motion(server_url, control.get('EXPERIMENT_ID', ''), frame_id,
-                                motion_area_frac * 100, [r["bbox"] for r in rois], camera_id)
-                except:
-                    pass
+                link.post("/motion", {"camera_id": camera_id, "experiment_id": control.get('EXPERIMENT_ID', ''),
+                                      "frame_id": frame_id, "motion_percent": round(float(motion_area_frac * 100), 4),
+                                      "rois": [{"bbox": r["bbox"]} for r in rois]})
 
             if control.get('SAVE_SAMPLE', False):
                 try:
@@ -931,6 +946,7 @@ def main(server_url, cam_source, target_fps, config_path=None, camera_id="camera
         evidence.close(truncated=True)
         for arc in evidence.join(timeout=300):
             print(f"[event-archive] {arc.dir}: encode still running at shutdown")
+        link.flush()
         sio.disconnect()
 
 if __name__ == "__main__":
@@ -945,14 +961,22 @@ if __name__ == "__main__":
     parser.add_argument("--fps", type=int, default=TARGET_FPS)
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config profile")
     parser.add_argument("--record-dir", type=str, default=None,
-                        help="2.6: also record the stored stream as encoder-native ROI "
-                             "segments (closed GOPs) under <dir>/<camera-id>/")
+                        help="2.6: also record the stored stream under <dir>/<camera-id>/ (--policy)")
+    parser.add_argument("--policy", choices=sorted(POLICIES), default=DEFAULT_POLICY,
+                        help="how the states are stored: v2 (default) holds still areas and stores an "
+                             "event once; v1 is the policy of the results before 2026-12-17")
+    parser.add_argument("--archive-encoder", choices=["gpu", "x264"], default=None,
+                        help="event clips: x264 (default) or gpu (VA-API, faster, about a fifth larger)")
     parser.add_argument("--no-stream", action="store_true",
-                        help="record only (needs --record-dir): no UDP stream, and none of the "
-                             "rate allocation and frame composition that serve it")
+                        help="record only (needs --record-dir): nothing is sent over UDP. Without it, "
+                             "v2 with --record-dir sends what it stores, everything else runs an "
+                             "encoder of its own for the stream")
+    parser.add_argument("--keep-gb", type=float, default=None,
+                        help="delete the oldest recorded files beyond this many GB (v2; event clips are "
+                             "never deleted; default: no limit)")
     parser.add_argument("--risk-model", type=str, default=None,
-                        help="3.5: calibrated risk-model settings (risk_model_<name>.json from "
-                             "evaluation/risk_calibration.py); default: original model")
+                        help="alarm-rule settings file, or 'original' for the hand-set rule; "
+                             "default: the policy's rule (v2: configs/alarm_rule_v2.json)")
     parser.add_argument("--use-optimizer", action="store_true", default=True,
                         help="Enable Lagrangian RD optimizer (default: enabled)")
     parser.add_argument("--no-optimizer", dest="use_optimizer", action="store_false",
@@ -967,6 +991,11 @@ if __name__ == "__main__":
         control['DETECTOR'] = args.detector
     if args.preview_every:
         control['PREVIEW_EVERY_N'] = max(1, args.preview_every)
+    control['POLICY'] = args.policy
+    if args.archive_encoder:
+        from event_archive import ARCHIVE_ENCODERS
+        control['ARCHIVE_ENCODER'] = ARCHIVE_ENCODERS[args.archive_encoder]
+    control['KEEP_GB'] = args.keep_gb
     if args.record_dir:
         control['RECORD_DIR'] = args.record_dir
     if args.no_stream:
@@ -975,4 +1004,5 @@ if __name__ == "__main__":
         control['STREAM'] = False
     if args.risk_model:
         control['RISK_MODEL'] = args.risk_model
-    main(args.server, args.cam, args.fps, args.config, args.camera_id, args.udp_port, args.use_optimizer)
+    main(args.server, args.cam, args.fps, args.config, args.camera_id, args.udp_port, args.use_optimizer,
+         stop=stop_event())

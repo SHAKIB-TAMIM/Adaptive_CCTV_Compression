@@ -46,6 +46,26 @@ STATE_WIDTH = {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: None}
 
 _RANK = {STATE_NORMAL: 0, STATE_ALERT: 1, STATE_CRITICAL: 2}
 
+# How a node stores the states.
+#   v1  every result before 2026-12-17: the tables above; a file per GOP with
+#       region offsets (roi_recorder); CRITICAL stored twice, as part of the
+#       stored stream and as an event clip.
+#   v2  one quality everywhere and still areas held (still_hold, hold_recorder),
+#       key frames every 20 s, and an event is stored once: while an event clip
+#       is open the stored stream pauses and refers to it. So the stream has no
+#       CRITICAL size of its own; if a clip fails, the event is stored like
+#       ALERT. After ALERT the stream keeps the ALERT size for linger_s: each
+#       change of size costs a key frame.
+POLICIES = {
+    "v1": {"state_fps": STATE_FPS, "gop_s": STATE_GOP_SECONDS, "width": STATE_WIDTH,
+           "linger_s": 0.0, "recorder": "regions", "archive_crf": 18},
+    "v2": {"state_fps": {STATE_NORMAL: 2.0, STATE_ALERT: None, STATE_CRITICAL: None},
+           "gop_s": {STATE_NORMAL: 20.0, STATE_ALERT: 20.0, STATE_CRITICAL: 20.0},
+           "width": {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: 854},
+           "linger_s": 10.0, "recorder": "hold", "archive_crf": 23},
+}
+DEFAULT_POLICY = "v2"
+
 
 class RiskStateMachine:
     """NORMAL/ALERT/CRITICAL with hysteresis (verbatim from capture_stream)."""
@@ -101,9 +121,22 @@ def state_output_fps(native_fps, state, state_fps=None):
     return native_fps / state_stride(native_fps, state, state_fps)
 
 
-def state_gop(native_fps, state, state_fps=None):
+def state_gop(native_fps, state, state_fps=None, gop_s=None):
     fps = state_output_fps(native_fps, state, state_fps)
-    return max(1, int(round(STATE_GOP_SECONDS[state] * fps)))
+    return max(1, int(round((gop_s or STATE_GOP_SECONDS)[state] * fps)))
+
+
+class StorageState:
+    """The state the stored stream follows: the highest one of the last
+    linger_s, so it goes up at once and comes down late."""
+
+    def __init__(self, linger_s=0.0):
+        self.linger_s = float(linger_s)
+        self._seen = {}
+
+    def step(self, state, t):
+        self._seen[state] = t
+        return max((s for s, u in self._seen.items() if t - u <= self.linger_s), key=_RANK.get)
 
 
 class StateFrameDecimator:
@@ -119,6 +152,10 @@ class StateFrameDecimator:
         self.state_fps = state_fps or STATE_FPS
         self._state = None
         self._phase = 0
+
+    def restart(self):
+        """The next frame is the first one of its state: kept."""
+        self._state = None
 
     def keep(self, state):
         if state != self._state:
