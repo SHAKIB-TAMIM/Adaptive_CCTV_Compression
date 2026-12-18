@@ -91,6 +91,54 @@ def test_buffer_integrity_detects_gaps_and_short_coverage():
     assert tp.buffer_integrity(short, 30, 15, 5)["ok"]   # clip only 5 s old
 
 
+class _FakeTime:
+    def __init__(self):
+        self.t, self.slept = 100.0, 0.0
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, s):
+        assert s >= 0
+        self.t += s
+        self.slept += s
+
+
+def test_loop_pacer_makes_up_slow_frames():
+    """Detection on every third frame: 120 ms, then 2 x 15 ms. 50 ms per frame on
+    average, so the loop must hold 15 fps although one frame in three overruns."""
+    ft = _FakeTime()
+    pacer = tp.LoopPacer(15, clock=ft.clock, sleep=ft.sleep)
+    t0, n = ft.t, 900
+    for i in range(n):
+        ft.t += 0.120 if i % 3 == 0 else 0.015
+        pacer.wait()
+    assert abs(n / (ft.t - t0) - 15.0) < 0.05
+    # the former rule (sleep the rest of each frame's own period) loses the overrun
+    old = sum(max(1 / 15, 0.120 if i % 3 == 0 else 0.015) for i in range(n))
+    assert n / old < 12
+
+
+def test_loop_pacer_never_bursts_after_a_stall_nor_sleeps_when_overloaded():
+    ft = _FakeTime()
+    pacer = tp.LoopPacer(15, clock=ft.clock, sleep=ft.sleep)
+    for _ in range(30):
+        ft.t += 0.005
+        pacer.wait()
+    ft.t += 20.0                                     # the camera stalls for 20 s
+    pacer.wait()
+    t0 = ft.t
+    for _ in range(150):
+        ft.t += 0.005
+        pacer.wait()
+    assert 150 / (ft.t - t0) < 16                    # back at 15 fps at once
+    slept = ft.slept
+    for _ in range(300):                             # a scene the CPU cannot follow
+        ft.t += 0.2
+        pacer.wait()
+    assert ft.slept == slept
+
+
 if __name__ == "__main__":   # works with or without pytest installed
     failed = 0
     for name, fn in sorted(globals().items()):

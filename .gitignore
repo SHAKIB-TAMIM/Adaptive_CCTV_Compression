@@ -28,6 +28,7 @@ build/
 # Keep these out of git: they show real people and places.
 /server/recordings/
 /server/events/
+/server/samples/
 
 # Paper drafts
 /paper/

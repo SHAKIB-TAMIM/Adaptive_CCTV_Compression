@@ -10,7 +10,7 @@ Pillow>=10.0.0
 ultralytics>=8.0.0
 
 # ──────────────────────────────────────────────────────
-#  Optional: Person Re-ID (colour histogram fallback if not installed)
+#  Optional: faster detector (--detector yolo-onnx)
 # ──────────────────────────────────────────────────────
 # onnxruntime>=1.16.0
 
@@ -18,6 +18,4 @@ ultralytics>=8.0.0
 #  Optional: Audio monitoring
 # ──────────────────────────────────────────────────────
 # PyAudio>=0.2.14
-# tensorflow-hub>=2.16.0
-# tensorflow-cpu>=2.16.0
-# soundfile>=0.12.0
+# ai-edge-litert>=2.1

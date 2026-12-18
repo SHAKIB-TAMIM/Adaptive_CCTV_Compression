@@ -37,7 +37,7 @@ def sha256_file(path):
 
 EVENT_FILE_PATTERNS = (
     "pre_*.jpg", "pre_*_meta.json", "post_*.jpg",       # legacy JPEG archives
-    "archive.mp4", "frames.jsonl", "event.json",        # video archives (2.17)
+    "archive.mp4", "frames.jsonl", "frames.jsonl.gz", "event.json",     # video archives (2.17)
 )
 
 

@@ -8,6 +8,22 @@ import numpy as np
 # COCO vehicle class IDs
 VEHICLE_CLASSES = {2, 3, 5, 6, 7}  # car, motorcycle, bus, train, truck
 
+_UNIT = np.arange(256, dtype=np.float32) / 255      # uint8 -> 0..1, as the networks expect
+
+LOW_LIGHT_MEAN = 80     # mean luma below which a frame is enhanced for the detector
+
+
+def low_light_enhance(frame, frame_mean):
+    """A dark frame as the detector should see it: contrast-limited histogram
+    equalisation of the lightness channel, stronger below a mean luma of 40.
+    It costs tens of milliseconds at 1080p, so call it only for frames that go
+    to the detector (until 2026-12-16 the nodes enhanced every dark frame and
+    used one in three)."""
+    clip = 4.0 if frame_mean < 40 else 3.0
+    l, a, b = cv2.split(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB))
+    l = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8)).apply(l)
+    return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+
 # ── Pluggable detector interface (U1: neural-ROI upgrade hook) ─────────────
 # All detectors must implement detect(frame, conf) -> [{bbox, priority, class}].
 # This keeps YOLOv8n as the thesis baseline while allowing Swin-Transformer,
@@ -114,6 +130,9 @@ class OnnxYoloDetector(BaseDetector):
             print(f"[detector] exporting {weights} -> {path}")
             exporter.export(weights, path)
         so = ort.SessionOptions()
+        # the network's threads must not spin while they wait for the next frame:
+        # that took a third of the detector's CPU time from the rest of the node
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         if threads:
             so.intra_op_num_threads = int(threads)
         self.session = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
@@ -125,8 +144,9 @@ class OnnxYoloDetector(BaseDetector):
 
     def detect(self, frame, conf=0.25):
         im = self.letterbox(image=frame)
-        x = np.ascontiguousarray(im[None, :, :, ::-1].transpose(0, 3, 1, 2)).astype(np.float32)
-        x /= 255
+        x = np.empty((1, 3, *im.shape[:2]), np.float32)
+        for k, plane in enumerate(cv2.split(im)[::-1]):         # BGR -> RGB planes, / 255
+            cv2.LUT(plane, _UNIT, dst=x[0, k])
         pred = self.session.run(None, {self.input_name: x})[0]
         det = self._nms.non_max_suppression(self._torch.from_numpy(pred), conf, self.iou, None, False,
                                             max_det=self.max_det, nc=0, end2end=False)[0]

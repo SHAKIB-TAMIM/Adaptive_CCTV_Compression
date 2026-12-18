@@ -406,6 +406,146 @@ def test_live_runner_matches_offline_calibration_path():
     assert (on_state == 2).any() and (on_state == 0).any()
 
 
+def _v2(floor=0.5, **k):
+    X = np.abs(np.random.default_rng(5).normal(0, 1, (50, len(rm.FEATURES))))
+    a = dict(gate="person/vehicle", standout={"alarms_per_hour": 6})
+    a.update(k)
+    return rm.make_settings("learned", floor, 10.0, 1, 15.0,
+                            logistic=_logistic_params(X, _demo_coef(), -1.0), **a)
+
+
+def _x(persons=1, vehicles=0):
+    x = np.zeros(len(rm.FEATURES))
+    x[rm.FEATURES.index("npers_max")], x[rm.FEATURES.index("nveh_max")] = persons, vehicles
+    return x
+
+
+def test_v1_settings_run_as_before_through_the_rule():
+    rng = np.random.default_rng(7)
+    s = np.clip(np.cumsum(rng.normal(0, 0.05, 6000)) % 1.0, 0, 1)
+    alert = np.repeat(rng.random(600) < 0.5, 10)
+    st = rm.make_settings("orig-tau", 0.6, 2.0, 8, 15.0)
+    assert st["format"] == rm.FORMAT and "gate" not in st and "standout" not in st
+    assert np.array_equal(rm.replay_rule(s, alert, None, rm.AlarmRule(st, 15.0)),
+                          _replay_ref(s, alert, 15.0, 0.6, 2.0, 8))
+
+
+def test_gate_needs_a_person_or_vehicle():
+    n = 300
+    for x, want in ((_x(0, 0), False), (_x(1, 0), True), (_x(0, 1), True)):
+        st = rm.replay_rule(np.full(n, 0.99), np.ones(n, bool), [x] * n, rm.AlarmRule(_v2(standout=None), 15.0))
+        assert bool((st == 2).any()) == want and (st >= 1).all()      # ALERT either way
+    only = rm.AlarmRule(_v2(gate="person", standout=None), 15.0)
+    assert not (rm.replay_rule(np.full(n, 0.99), np.ones(n, bool), [_x(0, 1)] * n, only) == 2).any()
+
+
+def test_threshold_follows_the_camera():
+    """A walkway whose score peaks every 20 s: the fixed threshold fires at
+    every peak, version 2 about six times an hour, and an incident that stands
+    out from the crowd is still caught on its first frame."""
+    fps, rng = 15.0, np.random.default_rng(8)
+    n = int(3 * 3600 * fps)
+    s = np.full(n, 0.2)
+    for a in range(0, n, int(20 * fps)):
+        s[a:a + 15] = rng.uniform(0.6, 0.9)
+    x, alert = [_x()] * n, np.ones(n, bool)
+    onsets = lambda st: int(((st[1:] == 2) & (st[:-1] != 2)).sum() + (st[0] == 2))    # noqa: E731
+    fixed = onsets(rm.replay_rule(s, alert, x, rm.AlarmRule(_v2(standout=None), fps)))
+    rule = rm.AlarmRule(_v2(), fps)
+    st = rm.replay_rule(s, alert, x, rule)
+    warm = int(600 * fps)
+    assert fixed == 540, fixed                                        # 180 an hour
+    assert onsets(st[:warm]) == 30                                    # no history yet: the floor
+    later = onsets(st[warm:]) / (n / fps / 3600 - 1 / 6)
+    assert 3 <= later <= 9, later
+    assert 0.85 < rule.standout.threshold < 0.9
+    quiet = rm.replay_rule(np.full(300, 0.2), np.ones(300, bool), [_x()] * 300, rule)
+    assert (quiet[151:] == 1).all()                                   # the hold has run out
+    assert rule.step(0.95, True, _x())[0] == rm.STATE_CRITICAL
+    # a quiet camera never goes below the floor
+    q = rm.Standout(0.5, fps)
+    for v in np.full(int(1800 * fps), 0.1):
+        assert q.update(v) == 0.5
+
+
+def test_standout_ignores_the_present_block():
+    q = rm.Standout(0.5, 15.0, alarms_per_hour=6, min_s=60.0)
+    for _ in range(int(120 * 15)):
+        q.update(0.3)
+    thr = [q.update(0.9) for _ in range(int(29 * 15))]                # an incident of 29 s
+    assert thr == [0.5] * len(thr)
+
+
+def test_live_v2_model_matches_its_replay():
+    rng = random.Random(9)
+    st = _v2(floor=0.3, standout={"alarms_per_hour": 6, "window_s": 120.0, "block_s": 2.0, "min_s": 10.0})
+    m, rule, seen = rm.RiskModel(st, fps=15), rm.AlarmRule(st, 15.0), set()
+    img, hold, rois = np.random.default_rng(9), 0, []
+    for k in range(1500):
+        if hold <= 0:
+            rois, hold = _rand_rois(rng), rng.randint(1, 40)
+        hold -= 1
+        gray = np.clip(img.normal(110, 12, (120, 160)) + 40 * (k % 97 < 20), 0, 255).astype(np.uint8)
+        state, _ = m.step(rois, rng.random() * 0.3, 14, rng.random() * 0.2, gray)
+        assert state == rule.step(m.score, m.risk >= 0.30, m.x)[0]
+        assert m.threshold == rule.threshold >= 0.3
+        seen.add(state)
+    assert len(seen) == 3 and "budget=6" in m.describe() and "gate=person/vehicle" in m.describe()
+
+
+def test_moving_raises_alert_only():
+    gray = np.full((120, 160), 100, np.uint8)
+    for settings in (None, rm.make_settings("orig-tau", 0.7, 5.0, 8, 15.0), _v2()):
+        m = rm.RiskModel(settings, fps=15)
+        assert [m.step([], 0.0, 14, 0.0, gray)[0] for _ in range(20)] == [rm.STATE_NORMAL] * 20
+        assert [m.step([], 0.0, 14, 0.0, gray, moving=True)[0] for _ in range(60)] == [rm.STATE_ALERT] * 60
+        back = [m.step([], 0.0, 14, 0.0, gray)[0] for _ in range(20)]
+        assert back[0] in (rm.STATE_ALERT, rm.STATE_NORMAL) and back[-1] == rm.STATE_NORMAL
+        assert m.risk == 0.0                                          # the reported risk is untouched
+
+
+def test_shown_score_is_the_deciding_one():
+    gray, person = np.full((120, 160), 100, np.uint8), [{"bbox": [60, 30, 80, 90], "priority": "high", "class": 0}]
+    m = rm.RiskModel(_v2(), fps=15)
+    for k in range(60):
+        state, _ = m.step(person if k >= 20 else [], 0.1, 14, 0.0, gray)
+        assert m.alarm_score == (m.score if m._sm.gate_open else 0.0)
+        if k < 20:
+            assert m.alarm_score == 0.0 and state == rm.STATE_NORMAL
+    assert m._sm.gate_open and m.alarm_score == m.score
+    m = rm.RiskModel(None, fps=15)
+    m.step(person, 0.1, 14, 0.0)
+    assert m.alarm_score == m.risk > 0 and m.threshold == 0.65
+
+
+def test_v2_settings_are_checked():
+    def bad(change):
+        s = json.loads(json.dumps(_v2()))
+        change(s)
+        try:
+            rm.RiskModel(s, fps=15)
+        except (ValueError, TypeError):
+            return True
+        return False
+    assert not bad(lambda s: None) and _v2()["format"] == rm.FORMAT_V2
+    assert bad(lambda s: s.update(format=rm.FORMAT))                  # an old node must not half-run it
+    assert bad(lambda s: s.update(gate="cat"))
+    assert bad(lambda s: s["standout"].update(alarms=3))
+    assert bad(lambda s: s.update(model="orig-tau"))
+
+
+def test_which_rule_a_node_runs():
+    v2 = rm.settings_for(None, "v2", 15)
+    assert v2["gate"] and v2["standout"]["alarms_per_hour"] == 6 and rm.RiskModel(v2, fps=15).name == "learned"
+    assert rm.settings_for(None, "v1", 15) is None                    # as everything measured before
+    assert rm.settings_for("original", "v2", 15) is None
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "rule.json"
+        p.write_text(json.dumps(_v2()))
+        assert rm.settings_for(str(p), "v1", 15) == rm.load_settings(p)
+    assert rm.settings_for(None, "v2", 14) and rm.settings_for(None, "v2", 25) is None      # trained at 15 fps
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     fails = 0

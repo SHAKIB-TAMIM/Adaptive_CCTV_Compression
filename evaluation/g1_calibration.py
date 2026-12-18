@@ -4,7 +4,8 @@ G1 (tasks 5.6 subset + 2.16): calibrate the NORMAL-state native-ROI offsets
 on >=5 static scenes, with a held-out test segment per scene, and evaluate
 the RateAllocator-driven offsets as their own method.
 
-Scenes (all classified static by scene_adaptivity; all contain objects):
+Scenes (all classified static by scene_adaptivity, but day_person and night are
+filmed by moving cameras, found 2026-12-16: claims C93 / C94; all contain objects):
   CDnet highway / pedestrians / streetCornerAtNight, UCF-Crime Fighting002 /
   Normal_015 / Normal_050, thesis day_person / night (portrait 4K -> 720 px
   wide). Each scene is split into a DEV segment (calibration) and a disjoint
@@ -43,6 +44,26 @@ experiments/smartcodec_20261208/PREREGISTRATION.md):
                                    scheme, GOP 300 and ROI mechanism.
                                    Smart codecs (Zipstream, H.265+) pair a
                                    long GOP with motion-driven ROI.
+Protected motion (2026-12-17):
+  P-protect[qh,qbg]                S3, and every moving area (the node's
+                                   motion_regions.MotionRegions) keeps normal
+                                   quality, so that an object the detector
+                                   misses does not get the background offset
+Tighter regions (2026-12-17):
+  T-tight[qh,qbg,w,m,g]            S3 with the regions drawn closer around the
+                                   objects: w frames per region update (S3: 15),
+                                   regions at least m px wide and high (S3: 64,
+                                   padding m/8 instead of 8, up to 24 regions
+                                   instead of 8), x265 quantisation groups of
+                                   g px (S3: x265's default, 32)
+  TP-tight[...]                    the same with the protected motion of P
+Still areas held (2026-12-17):
+  H-hold[qh,qbg,g]                 the node's still_hold before the encoder: what
+                                   is not new is not sent again (detected boxes,
+                                   the moving areas and every visible change are
+                                   live), GOP g frames, S3's offsets; qh0,qbg0 =
+                                   one quality everywhere, as the node records
+  L-gop[g]                         uniform with GOP g, scenecut off
 ROI-PSNR always uses the real detection boxes, whatever the arm encoded.
 
 Stage dev:   grid over S3 offsets on DEV segments -> ROI/global BD-rates.
@@ -105,6 +126,7 @@ SCENE_SETS = {
 }
 CRFS = [20, 24, 28, 32, 36, 40]
 CODEC = "libx265"        # --codec: libx265 (G1 / baselines) or libx264 (codec matrix, 3.8)
+PRESET = "medium"        # --preset of the arms' encodes (every result up to C107; the node uses veryfast)
 MAP_FRAMES = 20          # --map-frames: frames per segment for the Faster R-CNN mAP (4.1: 100)
 GRID_QH = [-0.05, -0.10, -0.20]
 GRID_QBG = [0.0, 0.05, 0.15]
@@ -201,6 +223,12 @@ def derived_cache(cache, kind):
         assert len(data) == len(frames), (scene, split, len(data), len(frames))
         sp = out / "derived_caches" / f"{scene}__{split}__{kind}.stats.json"
         sp.write_text(json.dumps(st))
+    elif kind == "protect":                     # detections + the node's moving areas
+        moving = node_motion(scene, split, seg_path(out, scene, split))
+        assert len(moving) == len(frames), (scene, split, len(moving), len(frames))
+        data = [{"frame_idx": f["frame_idx"],
+                 "boxes": f["boxes"] + [{"bbox": b, "priority": "protect", "class": -1} for b in m]}
+                for f, m in zip(frames, moving)]
     elif kind == "det":
         data = [{"frame_idx": f["frame_idx"],
                  "boxes": [dict(b, priority="high") for b in f["boxes"]]} for f in frames]
@@ -300,6 +328,101 @@ def motion_boxes(scene, split, seg, w, h, var=16):
                   "min_frac": MOTION_MIN_FRAC, "var_threshold": var}
 
 
+def warm_motion(scene, split, seg, w, h, fps, hold=None):
+    """(MotionRegions, step): the node's motion analysis at its 15 fps loop
+    (every step-th source frame), its background model warmed up on the source
+    before the segment (on the segment's own start when it begins at frame 0);
+    `hold` (StillHold) sees the same frames, without detections."""
+    from motion_regions import MotionRegions
+    src, scale, dev, test = SCENES[scene]
+    a = (dev if split == "dev" else test)[0]
+    step = max(1, int(round(fps / 15)))
+    m = MotionRegions(fps / step)
+    warm = raw_frames(seg, w, h, "yuv420p", n=MOTION_WARM) if a == 0 else raw_frames(
+        src, w, h, "yuv420p", f"trim=start_frame={max(0, a - 2 * MOTION_WARM)}:end_frame={a},setpts=PTS-STARTPTS"
+        + (f",{scale}" if scale else ""))
+    for i, f in enumerate(warm):
+        if i % step == 0:
+            m.update(f[:h])
+        if hold is not None:
+            hold.apply(f, m.mask, (), whole=m.whole)
+    return m, step
+
+
+def raw_frames(path, w, h, fmt, vf=None, n=None):
+    """Decoded frames as arrays of w columns ("gray": h rows, "yuv420p": h * 3 / 2)."""
+    import numpy as np
+    cmd = ["ffmpeg", "-v", "error", "-i", str(path)] + (["-vf", vf] if vf else []) + \
+          (["-frames:v", str(n)] if n else []) + ["-an", "-f", "rawvideo", "-pix_fmt", fmt, "-"]
+    size = w * h if fmt == "gray" else w * h * 3 // 2
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    while True:
+        buf = p.stdout.read(size)
+        if len(buf) < size:
+            break
+        yield np.frombuffer(buf, np.uint8).reshape(-1, w)
+    p.stdout.close()
+    p.wait()
+
+
+def node_motion(scene, split, seg):
+    """Moving areas per frame as the node finds them (frames between two
+    analysed ones keep the last result)."""
+    import native_roi_encoder as nre
+    w, h, fps, _ = nre.probe(str(seg))
+    m, step = warm_motion(scene, split, seg, w, h, fps)
+    out, last = [], []
+    for i, g in enumerate(raw_frames(seg, w, h, "gray")):
+        if i % step == 0:
+            last = m.update(g)
+        out.append(last)
+    return out
+
+
+def held_segment(out, scene, split, gop):
+    """The segment as the node hands it to the encoder: still_hold on every
+    frame, refreshed whole at each key frame. Lossless file plus statistics,
+    made once per segment."""
+    import numpy as np
+    import native_roi_encoder as nre
+    from still_hold import StillHold
+    seg = seg_path(out, scene, split)
+    dst = out / "held" / f"{scene}__{split}__g{gop}.mp4"
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    w, h, fps, n = nre.probe(str(seg))
+    boxes = [[b["bbox"] for b in f["boxes"]]
+             for f in json.loads((out / "caches" / f"{scene}__{split}.json").read_text())]
+    hold = StillHold(w, h, fps)
+    m, step = warm_motion(scene, split, seg, w, h, fps, hold)
+    tmp = Path(str(dst) + f".tmp{os.getpid()}.mp4")
+    p = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}",
+                          "-r", f"{fps:.6f}", "-i", "-", "-c:v", "libx264", "-qp", "0", "-preset", "veryfast",
+                          "-pix_fmt", "yuv420p", str(tmp)], stdin=subprocess.PIPE)
+    live, whole, ms = [], 0, []
+    for i, f in enumerate(raw_frames(seg, w, h, "yuv420p")):
+        if i % step == 0:
+            m.update(f[:h])
+        if i % gop == 0:
+            hold.reset()
+        t = time.perf_counter()
+        o = hold.apply(f, m.mask, boxes[i], whole=m.whole)
+        ms.append(1000 * (time.perf_counter() - t))
+        live.append(hold.live)
+        whole += m.whole
+        p.stdin.write(o.tobytes())
+    p.stdin.close()
+    if p.wait() != 0 or len(live) != n:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"held segment failed: {scene} {split}")
+    Path(str(dst) + ".json").write_text(json.dumps({
+        "live_share": round(float(np.mean(live)), 4), "whole_share": round(whole / n, 4),
+        "ms_per_frame": round(float(np.median(ms)), 2), "block": hold.block, "gop": gop}))
+    os.replace(tmp, dst)
+    return dst
+
+
 # ── RateAllocator -> per-region qoffsets (task 2.16) ─────────────────────
 def allocator_offsets(rects, frame, q_bg, w, h):
     """Map RateAllocator per-region rate shares to libx265 qoffsets.
@@ -364,7 +487,7 @@ def encode_allocator(src, cache, dst, crf, q_bg):
     gfile.write_text(";\n".join(lines))
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
            "-filter_complex_script", str(gfile), "-map", "[out]", "-r", f"{fps:.6f}",
-           "-frames:v", str(n), "-an", "-c:v", "libx265", "-preset", "medium",
+           "-frames:v", str(n), "-an", "-c:v", "libx265", "-preset", PRESET,
            "-crf", str(crf), "-g", "300", "-keyint_min", "150", "-pix_fmt", "yuv420p",
            "-x265-params", "scenecut=0:open-gop=0:log-level=error"] + COLOR + [str(dst)]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -435,20 +558,20 @@ def encode(arm, src, cache, dst, crf):
         comp.parent.mkdir(parents=True, exist_ok=True)
         build_composite(src, cache, comp)
         subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(comp),
-                        "-an", "-c:v", "libx265", "-preset", "medium", "-crf", str(crf),
+                        "-an", "-c:v", "libx265", "-preset", PRESET, "-crf", str(crf),
                         "-g", "300", "-keyint_min", "150", "-pix_fmt", "yuv420p",
                         "-x265-params", "scenecut=0:open-gop=0:log-level=error"]
                        + COLOR + [str(dst)], check=True)
         return
-    if arm == "A0-uniform" or arm == "S1-longgop":
-        g = 60 if arm == "A0-uniform" else 300
+    if arm in ("A0-uniform", "S1-longgop") or arm.startswith("L-gop"):
+        g = {"A0-uniform": 60, "S1-longgop": 300}.get(arm) or int(arm[arm.index("[") + 2:-1])
         if CODEC == "libx265":
             x265 = "log-level=error" + ("" if arm == "A0-uniform" else ":scenecut=0:open-gop=0")
             extra = ["-x265-params", x265]
         else:                                   # libx264: scene-cut off for the long GOP
             extra = [] if arm == "A0-uniform" else ["-sc_threshold", "0"]
         subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
-                        "-an", "-c:v", CODEC, "-preset", "medium", "-crf", str(crf),
+                        "-an", "-c:v", CODEC, "-preset", PRESET, "-crf", str(crf),
                         "-g", str(g), "-keyint_min", str(g // 2), "-pix_fmt", "yuv420p"]
                        + extra + COLOR + [str(dst)], check=True)
         return
@@ -474,10 +597,20 @@ def encode(arm, src, cache, dst, crf):
             cache = derived_cache(cache, "zone")
         elif arm.startswith("C-center"):
             cache = derived_cache(cache, "center")
+        elif arm.startswith(("P-protect", "TP-tight")):
+            cache = derived_cache(cache, "protect")
+    shape, gop = dict(roi_window=15, max_regions=8, pad=8, min_size=64), 300
+    if arm.startswith("H-hold"):
+        gop = int(body.split(",")[2][1:])
+        out = Path(dst).parent.parent.parent
+        src = held_segment(out, *Path(src).stem.rsplit("__", 1), gop)
+    if arm.startswith(("T-tight", "TP-tight")):
+        w, m, g = (int(x[1:]) for x in body.split(",")[2:5])
+        shape = dict(roi_window=w, max_regions=24, pad=m // 8, min_size=m, x265_extra=f"qg-size={g}")
     import native_roi_encoder as nre
     ns = Namespace(source=str(src), cache=str(cache), output=str(dst), codec=CODEC,
-                   bitrate=0, crf=crf, preset="medium", gop=300, mode="graph",
-                   roi_window=15, bg_when_empty=True, max_regions=8, pad=8, min_size=64,
+                   bitrate=0, crf=crf, preset=PRESET, gop=gop, mode="graph",
+                   bg_when_empty=True, **shape,
                    order="roi_first", auto_static=False, workdir=None, keep_chunks=False,
                    q_high=qh, q_med=qm, q_bg=qbg)
     if nre.encode(ns) != 0:
@@ -657,13 +790,16 @@ def main():
     p.add_argument("--qbg", type=float, default=None)
     p.add_argument("--codec", default="libx265", choices=["libx265", "libx264"])
     p.add_argument("--map-frames", type=int, default=20)
+    p.add_argument("--preset", default="medium", help="encoder preset of the arms (the node: veryfast)")
     p.add_argument("--arms", default=None,
                    help="';'-separated arm list overriding the stage's default")
+    p.add_argument("--crfs", default="", help="comma list instead of the full CRF ladder (exploration)")
     p.add_argument("--scenes", default="g1", choices=sorted(SCENE_SETS),
                    help="scene set: g1 (the 8 G1 scenes) or new (added 2026-12-11)")
     a = p.parse_args()
-    global CODEC, MAP_FRAMES, SCENES
-    CODEC, MAP_FRAMES = a.codec, a.map_frames
+    global CODEC, MAP_FRAMES, SCENES, CRFS, PRESET
+    CODEC, MAP_FRAMES, PRESET = a.codec, a.map_frames, a.preset
+    CRFS = [int(c) for c in a.crfs.split(",")] if a.crfs else CRFS
     SCENES = SCENE_SETS[a.scenes]           # before the worker pool forks
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -685,6 +821,14 @@ def main():
                      if a_.startswith("M-motion")}):     # once per segment, not per worker
         for sc in SCENES:
             derived_cache(out / "caches" / f"{sc}__{split}.json", f"motion{v}")
+    if any(a_.startswith(("P-protect", "TP-tight")) for a_ in arms):
+        for sc in SCENES:
+            derived_cache(out / "caches" / f"{sc}__{split}.json", "protect")
+    for g in sorted({int(a_[:-1].split(",")[2][1:]) for a_ in arms if a_.startswith("H-hold")}):
+        for sc in SCENES:
+            held_segment(out, sc, split, g)
+            print(f"[g1] held {sc} {split}: "
+                  + (out / "held" / f"{sc}__{split}__g{g}.mp4.json").read_text(), flush=True)
     jobs = [(sc, split, arm, crf, str(out)) for sc in SCENES for arm in arms for crf in CRFS]
     t0 = time.perf_counter()
     rows = run_jobs(out, jobs, a.workers, out / f"rows_{split}.jsonl")
@@ -718,7 +862,7 @@ def main():
     (out / f"provenance_{split}.json").write_text(json.dumps({
         "command": " ".join(sys.argv), "wall_s": round(time.perf_counter() - t0, 1),
         "scenes": {k: [str(v[0].relative_to(ROOT)), v[1], v[2], v[3]] for k, v in SCENES.items()},
-        "crfs": CRFS, "arms": arms}, indent=1))
+        "crfs": CRFS, "arms": arms, "preset": PRESET}, indent=1))
     for arm, s in summ.items():
         print(f"{arm:28s} ROI mean {s['roi_psnr']['mean']} (n={s['roi_psnr']['n_valid']})  "
               f"PSNR mean {s['psnr']['mean']} (n={s['psnr']['n_valid']})")

@@ -6,9 +6,16 @@ Runs scene_adaptivity.analyze_clip on a labelled clip set and writes a CSV
 (clip, label, predicted, median/p90 global shift, motion coverage, correct).
 
 Labels: 'static' for fixed-mount footage (CDnet-2014 baseline, UCF-Crime CCTV,
-own fixed clips), 'moving' for synthetic pan/shake derivatives of static CDnet
-scenes and for clips whose camera visibly moves (crowd.mp4: background arch
-shifts between frames 0/230/455).
+day_empty, crowd), 'moving' for synthetic pan/shake derivatives of static CDnet
+scenes and for clips whose camera moves (day_person, night, motion_only).
+
+Corrected 2026-12-16: three hand labels were wrong, each in the direction of the
+test's own answer, which made the score of 2026-11-16 (14/14, static_detection.csv)
+look perfect. camera_motion_check.py --c23 measured the cameras: day_person
+drifts and night is filmed from a car (both were labelled static), and crowd is a
+fixed camera in front of a dense crowd (was labelled moving). The test is right
+on 11/14: it misses slow drift and forward motion, and it takes a crowd that
+fills the frame for camera motion (claim C93).
 
 Usage:
   python3 evaluation/w2_static_detect_eval.py --out experiments/<dir>/static_detection.csv
@@ -33,12 +40,12 @@ CLIPS = [
     ("data/public/ucf_crime/Normal/Normal_Videos_015_x264.mp4", "static"),
     ("data/public/ucf_crime/Normal/Normal_Videos_050_x264.mp4", "static"),
     ("data/thesis_clips/day_empty.mp4", "static"),
-    ("data/thesis_clips/day_person.mp4", "static"),
-    ("data/thesis_clips/night.mp4", "static"),
+    ("data/thesis_clips/day_person.mp4", "moving"),
+    ("data/thesis_clips/night.mp4", "moving"),
     (f"{SRC}/neg_slowpan_pedestrians.mp4", "moving"),
     (f"{SRC}/neg_pan_highway.mp4", "moving"),
     (f"{SRC}/neg_shake_pedestrians.mp4", "moving"),
-    ("data/thesis_clips/crowd.mp4", "moving"),
+    ("data/thesis_clips/crowd.mp4", "static"),
     ("data/thesis_clips/motion_only.mp4", "moving"),
 ]
 

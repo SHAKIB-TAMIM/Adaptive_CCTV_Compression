@@ -9,6 +9,7 @@ import subprocess
 import signal
 import time
 import shutil
+from importlib.util import find_spec
 
 # ── Colors ──
 class C:
@@ -27,15 +28,34 @@ def fail(msg): print(f"{C.RED}  ✗{C.NC} {msg}")
 # ── Project paths ──
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROCESSES = []
+NODE = None
+RECORD_DIR = os.path.abspath(os.environ.get("CCTV_RECORD_DIR") or os.path.join(PROJECT_DIR, "server", "recordings"))
+EVENT_DIR = os.path.abspath(os.environ.get("CCTV_EVENT_DIR") or os.path.join(PROJECT_DIR, "server", "events"))
+ENV = {**os.environ, "CCTV_RECORD_DIR": RECORD_DIR, "CCTV_EVENT_DIR": EVENT_DIR}
+
+def node_command():
+    """The node as start.sh runs it: it records (policy v2) and sends what it stores."""
+    fast = find_spec("onnxruntime") and (
+        find_spec("onnx") or os.path.exists(os.path.join(PROJECT_DIR, "models", "yolov8n.onnx")))
+    return [sys.executable, "-u", "camera_manager.py",
+            "--server", "http://127.0.0.1:5000",
+            "--config", os.path.abspath(os.environ.get("CCTV_CONFIG")
+                                        or os.path.join(PROJECT_DIR, "configs", "cameras.yaml")),
+            "--record-dir", RECORD_DIR, "--keep-gb", os.environ.get("CCTV_KEEP_GB", "2"),
+            "--detector", "yolo-onnx" if fast else "yolo", "--archive-encoder", "gpu", "--preview-every", "2",
+            *([] if os.environ.get("CCTV_DISCOVER") == "0" else ["--discover"])]
 
 def cleanup(sig=None, frame=None):
-    """Kill all child processes on exit."""
+    """Stop all child processes on exit. The node goes first and gets the time to
+    finish its event clips, which have no manifest otherwise."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     print()
     log("Shutting down...")
-    for p in PROCESSES:
+    for p in sorted(PROCESSES, key=lambda p: p is not NODE):
         try:
             p.terminate()
-            p.wait(timeout=3)
+            p.wait(timeout=90 if p is NODE else 3)
         except:
             try:
                 p.kill()
@@ -127,9 +147,7 @@ def main():
     # ── Stop previous instances ──
     log("Stopping previous instances...")
     if sys.platform != 'win32':
-        subprocess.run(["pkill", "-f", "node server.js"], capture_output=True)
-        subprocess.run(["pkill", "-f", "camera_manager.py"], capture_output=True)
-        subprocess.run(["pkill", "-f", "capture_stream.py"], capture_output=True)
+        subprocess.run(["bash", os.path.join(PROJECT_DIR, "stop.sh"), "--keep-dashboard"], capture_output=True)
     else:
         subprocess.run(["taskkill", "/F", "/IM", "node.exe"], capture_output=True)
     time.sleep(1)
@@ -140,7 +158,7 @@ def main():
     server_log = open("/tmp/cctv_server.log" if sys.platform != 'win32' else "cctv_server.log", "w")
     server_proc = subprocess.Popen(
         ["node", "server.js"],
-        cwd=os.path.join(PROJECT_DIR, "server"),
+        cwd=os.path.join(PROJECT_DIR, "server"), env=ENV,
         stdout=server_log,
         stderr=subprocess.STDOUT,
     )
@@ -155,16 +173,12 @@ def main():
     log("Starting edge-node (auto-discovering cameras)...")
     edge_log = open("/tmp/cctv_edge.log" if sys.platform != 'win32' else "cctv_edge.log", "w")
     edge_proc = subprocess.Popen(
-        [sys.executable, "-u", "camera_manager.py",
-         "--server", "http://127.0.0.1:5000",
-         "--config", "../configs/cameras.yaml",
-         "--use-optimizer",
-         "--no-audio",
-         "--discover"],
-        cwd=os.path.join(PROJECT_DIR, "edge-node"),
+        node_command(), cwd=os.path.join(PROJECT_DIR, "edge-node"), env=ENV,
         stdout=edge_log,
         stderr=subprocess.STDOUT,
     )
+    global NODE
+    NODE = edge_proc
     PROCESSES.append(edge_proc)
     time.sleep(5)
     if edge_proc.poll() is None:

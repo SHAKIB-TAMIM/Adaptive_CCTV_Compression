@@ -24,6 +24,7 @@ recall simulator (evaluation/w3_event_recall.py) run the same code.
 
 import collections
 import math
+import time
 
 STATE_NORMAL = "normal"
 STATE_ALERT = "alert"
@@ -44,6 +45,26 @@ STATE_GOP_SECONDS = {STATE_NORMAL: 10.0, STATE_ALERT: 2.0, STATE_CRITICAL: 0.67}
 STATE_WIDTH = {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: None}
 
 _RANK = {STATE_NORMAL: 0, STATE_ALERT: 1, STATE_CRITICAL: 2}
+
+# How a node stores the states.
+#   v1  every result before 2026-12-17: the tables above; a file per GOP with
+#       region offsets (roi_recorder); CRITICAL stored twice, as part of the
+#       stored stream and as an event clip.
+#   v2  one quality everywhere and still areas held (still_hold, hold_recorder),
+#       key frames every 20 s, and an event is stored once: while an event clip
+#       is open the stored stream pauses and refers to it. So the stream has no
+#       CRITICAL size of its own; if a clip fails, the event is stored like
+#       ALERT. After ALERT the stream keeps the ALERT size for linger_s: each
+#       change of size costs a key frame.
+POLICIES = {
+    "v1": {"state_fps": STATE_FPS, "gop_s": STATE_GOP_SECONDS, "width": STATE_WIDTH,
+           "linger_s": 0.0, "recorder": "regions", "archive_crf": 18},
+    "v2": {"state_fps": {STATE_NORMAL: 2.0, STATE_ALERT: None, STATE_CRITICAL: None},
+           "gop_s": {STATE_NORMAL: 20.0, STATE_ALERT: 20.0, STATE_CRITICAL: 20.0},
+           "width": {STATE_NORMAL: 640, STATE_ALERT: 854, STATE_CRITICAL: 854},
+           "linger_s": 10.0, "recorder": "hold", "archive_crf": 23},
+}
+DEFAULT_POLICY = "v2"
 
 
 class RiskStateMachine:
@@ -100,9 +121,22 @@ def state_output_fps(native_fps, state, state_fps=None):
     return native_fps / state_stride(native_fps, state, state_fps)
 
 
-def state_gop(native_fps, state, state_fps=None):
+def state_gop(native_fps, state, state_fps=None, gop_s=None):
     fps = state_output_fps(native_fps, state, state_fps)
-    return max(1, int(round(STATE_GOP_SECONDS[state] * fps)))
+    return max(1, int(round((gop_s or STATE_GOP_SECONDS)[state] * fps)))
+
+
+class StorageState:
+    """The state the stored stream follows: the highest one of the last
+    linger_s, so it goes up at once and comes down late."""
+
+    def __init__(self, linger_s=0.0):
+        self.linger_s = float(linger_s)
+        self._seen = {}
+
+    def step(self, state, t):
+        self._seen[state] = t
+        return max((s for s, u in self._seen.items() if t - u <= self.linger_s), key=_RANK.get)
 
 
 class StateFrameDecimator:
@@ -119,6 +153,10 @@ class StateFrameDecimator:
         self._state = None
         self._phase = 0
 
+    def restart(self):
+        """The next frame is the first one of its state: kept."""
+        self._state = None
+
     def keep(self, state):
         if state != self._state:
             self._state = state
@@ -127,6 +165,33 @@ class StateFrameDecimator:
         keep = (self._phase % k) == 0
         self._phase += 1
         return keep
+
+
+class LoopPacer:
+    """Holds a live node's analysis loop at `fps` on average.
+
+    Frames do not cost the same: the detector runs on every third one. Each
+    frame is due one period after the previous one was DUE, not after it was
+    finished, so the overrun of a detection frame is made up on the next two.
+    (Until 2026-12-16 the nodes slept the rest of each frame's own period and
+    lost every overrun: a 720p camera that could be analysed at 19.8 fps ran at
+    12.2.) More than max_lag_s behind, the schedule restarts from now, so a
+    stall is not followed by a burst.
+    """
+
+    def __init__(self, fps, max_lag_s=1.0, clock=time.monotonic, sleep=time.sleep):
+        self.period, self.max_lag_s = 1.0 / fps, max_lag_s
+        self._clock, self._sleep = clock, sleep
+        self._due = clock()
+
+    def wait(self):
+        """Once per frame, at the end of the loop."""
+        self._due += self.period
+        now = self._clock()
+        if now < self._due:
+            self._sleep(self._due - now)
+        elif now - self._due > self.max_lag_s:
+            self._due = now
 
 
 class TimeWindowBuffer:

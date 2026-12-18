@@ -340,6 +340,9 @@ def main():
     print(f"[meva] risk model: {model_name}" + (f" ({a.risk_model})" if model else ""), flush=True)
 
     todo = [c for c in clips if c["key"] not in done]
+    # the storage sample follows the clip list, not the to-do list, so a
+    # resumed run measures the same clips as an uninterrupted one
+    list_pos = {c["key"]: k for k, c in enumerate(clips)}
     fetched = {}
 
     def fetch(c):
@@ -385,7 +388,7 @@ def main():
                "critical_onsets": sum(1 for x, y in zip(runs, runs[1:])
                                       if y["state"] == STATE_CRITICAL),
                "bytes": {}, "bytes_by_state": {}, "storage_runs": {},
-               "storage_measured": (i % a.storage_every == 0), "risk_model": model_name}
+               "storage_measured": (list_pos[c["key"]] % a.storage_every == 0), "risk_model": model_name}
         if runs and runs[0]["state"] == STATE_CRITICAL and not contiguous:
             row["critical_onsets"] += 1
         # onset times (s from the clip start), for the coalesced archive cost

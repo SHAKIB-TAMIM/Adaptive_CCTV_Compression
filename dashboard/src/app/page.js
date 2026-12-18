@@ -38,6 +38,7 @@ export default function Home() {
   const [fps, setFps] = useState(0);
   const [rois, setRois] = useState([]);
   const [risk, setRisk] = useState(0.0);
+  const [alarmAt, setAlarmAt] = useState(null);      // the camera's alarm threshold now
   const [surveillance_state, setSurveillance_state] = useState("normal");
   
   // Bandwidth metrics
@@ -57,6 +58,8 @@ export default function Home() {
   const [gopSize, setGopSize] = useState(120);
   const [resW, setResW] = useState(640);
   const [resH, setResH] = useState(480);
+  // the node sends what it stores (recording policy v2): its quality is fixed
+  const [fixedQuality, setFixedQuality] = useState(false);
 
   // Sliders & Controls (Synced with server)
   const [bgScale, setBgScale] = useState(0.5);
@@ -89,6 +92,15 @@ export default function Home() {
   // Local state for auto-adaptation lock
   const [autoLockSecs, setAutoLockSecs] = useState(0);
 
+  // Show a camera that exists: "camera_0" is only the name used before the list is known
+  const applyCameras = (data) => {
+    if (!Array.isArray(data) || data.length === 0) return;
+    setCameras(data);
+    if (!data.some((c) => c.id === selectedCameraRef.current)) {
+      setSelectedCamera((data.find((c) => c.status === "online") || data[0]).id);
+    }
+  };
+
   useEffect(() => {
     // Connect to Node.js socket server
     const socket = io(VIEW_NS, { transports: ["websocket", "polling"] });
@@ -111,12 +123,14 @@ export default function Home() {
 
         setFrameId(msg.frame_id);
         setRisk(msg.risk || 0.0);
+        setAlarmAt(msg.alarm_at ?? null);
         setSurveillance_state(msg.state || "normal");
         setRois(msg.rois || []);
         setFrameMean(msg.frame_mean || 0);
         setGopSize(msg.gop_size || 120);
         setResW(msg.res_w || 0);
         setResH(msg.res_h || 0);
+        setFixedQuality(!!msg.fixed_quality);
 
         const now = Date.now();
         const last = lastFrameTimes.current[camId] || now;
@@ -162,7 +176,7 @@ export default function Home() {
 
             // Draw classification badge label
             ctx.font = "bold 13px monospace";
-            const label = priority.toUpperCase();
+            const label = r.track_id ? `PERSON ${r.track_id}` : priority.toUpperCase();
             const labelW = ctx.measureText(label).width + 12;
             ctx.fillStyle = color;
             ctx.beginPath();
@@ -257,11 +271,7 @@ export default function Home() {
     // Fetch camera list
     fetch(CAMERAS_URL)
       .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data) && data.length > 0) {
-          setCameras(data);
-        }
-      })
+      .then(applyCameras)
       .catch(() => {});
 
     return () => {
@@ -292,9 +302,7 @@ export default function Home() {
     const interval = setInterval(() => {
       fetch(CAMERAS_URL)
         .then((res) => res.json())
-        .then((data) => {
-          if (Array.isArray(data)) setCameras(data);
-        })
+        .then(applyCameras)
         .catch(() => {});
     }, 5000);
     return () => clearInterval(interval);
@@ -388,6 +396,8 @@ export default function Home() {
     ctx.stroke();
   };
 
+  const locked = autoEnabled || fixedQuality;
+
   return (
     <div className="min-h-screen bg-[#08090f] text-[#c9ccd8] font-sans antialiased overflow-x-hidden">
       
@@ -445,7 +455,7 @@ export default function Home() {
             <span className="text-slate-500">Auto-BW Lock:</span> <span className="font-mono text-cyan-400 font-semibold">{autoLockSecs > 0 ? `${autoLockSecs}s` : "Inactive"}</span>
           </div>
           <div className="text-slate-400">
-            <span className="text-slate-500">Server Status:</span> <span className="text-emerald-400 font-semibold">ONLINE</span>
+            <span className="text-slate-500">Server Status:</span> <span className={`font-semibold ${isConnected ? "text-emerald-400" : "text-red-400"}`}>{isConnected ? "ONLINE" : "OFFLINE"}</span>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -507,7 +517,7 @@ export default function Home() {
               {currentAudio && (
                 <div className="absolute top-4 right-4 z-20 animate-in fade-in slide-in-from-top-2 duration-300 pointer-events-none">
                   <div className={`px-3 py-2 rounded-xl backdrop-blur-md border shadow-lg font-mono text-sm font-bold flex items-center gap-2.5 ${
-                    currentAudio.audioType === "gunshot" || currentAudio.audioType === "explosion"
+                    ["gunshot", "explosion", "scream", "glass_break"].includes(currentAudio.audioType)
                       ? "bg-red-950/90 text-red-300 border-red-500/60 shadow-red-500/20"
                       : currentAudio.audioType === "alarm" || currentAudio.audioType === "siren"
                       ? "bg-purple-950/90 text-purple-300 border-purple-500/60 shadow-purple-500/20"
@@ -534,6 +544,7 @@ export default function Home() {
                       "bg-emerald-500"
                     }`} />
                     {surveillance_state.toUpperCase()} MODE // RISK: {risk.toFixed(2)}
+                    {alarmAt !== null && <span className="text-[10px] font-normal opacity-70">alarm at {alarmAt.toFixed(2)}</span>}
                   </div>
                 </div>
               </div>
@@ -544,7 +555,7 @@ export default function Home() {
                   CAM: <span className="text-slate-300">{selectedCamera}</span><br/>
                   SYS.REF: <span className="text-slate-300">UDP://127.0.0.1</span><br/>
                   DEC: <span className="text-slate-300">{frameMean > 0 ? `YOLOv8N + CLAHE (${Math.round(frameMean)}lux)` : 'YOLOv8N-INFERENCE'}</span><br/>
-                  ENC: <span className="text-slate-300">{codec.toUpperCase()} @ {bitrate}kbps</span>
+                  ENC: <span className="text-slate-300">{fixedQuality ? "H.265 CRF 28, EVENT CLIPS H.264" : `${codec.toUpperCase()} @ ${bitrate}kbps`}</span>
                 </div>
                 <div className="flex gap-2">
                   <button
@@ -581,11 +592,11 @@ export default function Home() {
                 <p className="text-[8px] text-slate-600">UDP stream</p>
               </div>
               <div className="flex flex-col items-center">
-                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Net Saved</p>
+                <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Below Preview</p>
                 <p className={`text-base font-bold font-mono ${
                   bandwidthSaved > 80 ? "text-emerald-400" : bandwidthSaved > 50 ? "text-amber-400" : "text-red-400"
                 }`}>{bandwidthSaved.toFixed(1)}%</p>
-                <p className="text-[8px] text-slate-600">preview vs stream</p>
+                <p className="text-[8px] text-slate-600">stream vs JPEG preview</p>
               </div>
               <div className="flex flex-col items-center">
                 <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Storage</p>
@@ -595,9 +606,9 @@ export default function Home() {
               <div className="flex flex-col items-center">
                 <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">Risk</p>
                 <p className={`text-base font-bold font-mono ${
-                  risk > 0.55 ? "text-red-400" : risk > 0.25 ? "text-amber-400" : "text-emerald-400"
+                  risk >= (alarmAt ?? 0.55) ? "text-red-400" : risk > 0.25 ? "text-amber-400" : "text-emerald-400"
                 }`}>{risk.toFixed(2)}</p>
-                <p className="text-[8px] text-slate-600">0–1</p>
+                <p className="text-[8px] text-slate-600">{alarmAt === null ? "0–1" : `alarm at ${alarmAt.toFixed(2)}`}</p>
               </div>
               <div className="flex flex-col items-center">
                 <p className="text-[9px] text-slate-500 tracking-wider uppercase font-semibold">GOP</p>
@@ -663,7 +674,8 @@ export default function Home() {
                 )}
                 <button
                   onClick={toggleAutoAdapt}
-                  className={`relative w-12 h-6 rounded-full transition-colors duration-200 ${
+                  disabled={fixedQuality && !autoEnabled}
+                  className={`relative w-12 h-6 rounded-full transition-colors duration-200 disabled:opacity-40 disabled:cursor-not-allowed ${
                     autoEnabled ? "bg-emerald-500" : "bg-slate-700"
                   }`}
                 >
@@ -687,13 +699,21 @@ export default function Home() {
               </div>
             )}
 
+            {fixedQuality && (
+              <p className="bg-cyan-950/30 border border-cyan-500/20 rounded-lg px-3 py-2 text-[10px] text-slate-400">
+                This camera sends exactly what it stores: one fixed quality, and still areas are not sent again.
+                Quality, codec and bitrate settings do not apply to it.
+              </p>
+            )}
+
             {/* Presets Grid */}
             <div>
               <p className="text-[10px] text-slate-500 mb-2 font-semibold uppercase tracking-wider">Operational Profiles</p>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   onClick={() => applyProfile("ultra_low", { bg_scale: 0.2, bg_quality: 5, roi_quality: 50, detect_every_n: 6, codec: "libx265", bitrate: 600 })}
-                  className={`p-2 rounded-xl border text-left transition-all duration-200 ${
+                  disabled={fixedQuality}
+                  className={`p-2 rounded-xl border text-left transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed ${
                     activeProfile === "ultra_low" 
                       ? "bg-purple-950/40 border-purple-500/50 text-white shadow-lg shadow-purple-500/10" 
                       : "bg-slate-900/40 border-slate-800/80 hover:border-slate-700 text-slate-400 hover:text-slate-200"
@@ -705,7 +725,8 @@ export default function Home() {
 
                 <button
                   onClick={() => applyProfile("balanced", { bg_scale: 0.5, bg_quality: 20, roi_quality: 85, detect_every_n: 3, codec: "libx265", bitrate: 1500 })}
-                  className={`p-2 rounded-xl border text-left transition-all duration-200 ${
+                  disabled={fixedQuality}
+                  className={`p-2 rounded-xl border text-left transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed ${
                     activeProfile === "balanced" 
                       ? "bg-cyan-950/40 border-cyan-500/50 text-white shadow-lg shadow-cyan-500/10" 
                       : "bg-slate-900/40 border-slate-800/80 hover:border-slate-700 text-slate-400 hover:text-slate-200"
@@ -717,7 +738,8 @@ export default function Home() {
 
                 <button
                   onClick={() => applyProfile("high_quality", { bg_scale: 0.8, bg_quality: 45, roi_quality: 95, detect_every_n: 1, codec: "libx265", bitrate: 3500 })}
-                  className={`p-2 rounded-xl border text-left transition-all duration-200 ${
+                  disabled={fixedQuality}
+                  className={`p-2 rounded-xl border text-left transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed ${
                     activeProfile === "high_quality" 
                       ? "bg-emerald-950/40 border-emerald-500/50 text-white shadow-lg shadow-emerald-500/10" 
                       : "bg-slate-900/40 border-slate-800/80 hover:border-slate-700 text-slate-400 hover:text-slate-200"
@@ -753,9 +775,9 @@ export default function Home() {
                 </div>
                 <input
                   type="range" min="0.2" max="1.0" step="0.05" value={bgScale}
-                  disabled={autoEnabled}
+                  disabled={locked}
                   onChange={(e) => { setBgScale(parseFloat(e.target.value)); emitControl({ bg_scale: parseFloat(e.target.value) }); setActiveProfile("custom"); }}
-                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${autoEnabled ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
+                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${locked ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
                 />
               </div>
 
@@ -767,9 +789,9 @@ export default function Home() {
                 </div>
                 <input
                   type="range" min="5" max="95" step="5" value={bgQuality}
-                  disabled={autoEnabled}
+                  disabled={locked}
                   onChange={(e) => { setBgQuality(parseInt(e.target.value)); emitControl({ bg_quality: parseInt(e.target.value) }); setActiveProfile("custom"); }}
-                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${autoEnabled ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
+                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${locked ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
                 />
               </div>
 
@@ -781,9 +803,9 @@ export default function Home() {
                 </div>
                 <input
                   type="range" min="40" max="100" step="5" value={roiQuality}
-                  disabled={autoEnabled}
+                  disabled={locked}
                   onChange={(e) => { setRoiQuality(parseInt(e.target.value)); emitControl({ roi_quality: parseInt(e.target.value) }); setActiveProfile("custom"); }}
-                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${autoEnabled ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
+                  className={`w-full bg-slate-900 rounded-lg appearance-none h-1 cursor-pointer ${locked ? "opacity-40 cursor-not-allowed" : "accent-cyan-500"}`}
                 />
               </div>
 
@@ -849,8 +871,9 @@ export default function Home() {
                 <label className="block text-[10px] text-slate-500 uppercase tracking-wider font-semibold mb-1">Target Codec</label>
                 <select
                   value={codec}
+                  disabled={fixedQuality}
                   onChange={(e) => { setCodec(e.target.value); emitControl({ codec: e.target.value }); }}
-                  className="w-full bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg p-2 focus:outline-none focus:border-cyan-500"
+                  className="w-full bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg p-2 focus:outline-none focus:border-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <option value="libx264">H.264 (libx264)</option>
                   <option value="libx265">H.265 / HEVC (libx265)</option>
@@ -869,8 +892,9 @@ export default function Home() {
                 <label className="block text-[10px] text-slate-500 uppercase tracking-wider font-semibold mb-1">Override Max Bitrate</label>
                 <select
                   value={bitrate}
+                  disabled={fixedQuality}
                   onChange={(e) => { setBitrate(parseInt(e.target.value)); emitControl({ bitrate: parseInt(e.target.value) }); }}
-                  className="w-full bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg p-2 focus:outline-none focus:border-cyan-500"
+                  className="w-full bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg p-2 focus:outline-none focus:border-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <option value={500}>500 kbps (GPRS)</option>
                   <option value={1000}>1000 kbps (3G)</option>

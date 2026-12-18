@@ -18,7 +18,7 @@ swept offline without decoding the video again:
           divided by box height, and moving-pixel fraction
   scene   brightness, histogram correlation to the previous analysed frame
           (shot cuts), phase-correlation global shift every 5th source frame
-          (scene_adaptivity's validated static/moving test)
+          (scene_adaptivity's static/moving test; for its limits see C93)
 
 Flow and motion are in pixels of the 320-px luma per analysed-frame step;
 times are source time (frame index / source fps). The motion and brightness

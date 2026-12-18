@@ -1,9 +1,15 @@
 """
-yamnet_classifier.py — YAMNet-based 11-class audio classifier.
+yamnet_classifier.py — YAMNet-based audio classifier: 12 names for the dashboard, and the
+sounds of danger for the camera.
 
 Runs YAMNet (TFLite) on 0.975s windows of 16kHz audio with 75% overlap.
-Maps YAMNet's 521 AudioSet classes to 11 surveillance-relevant classes.
+Maps YAMNet's 521 AudioSet classes to 12 surveillance-relevant classes.
 Applies temporal smoothing (median over last 3 windows).
+
+Danger is judged apart from the names (DANGER, heard): a shot beside loud talk is still a
+shot, and thunder, fireworks, car horns and telephones are not danger, although the model
+also gives them high marks for "explosion" or "alarm". Classes and limit were chosen on
+sounds set aside for it (evaluation/sound_alarms.py).
 
 Usage (from audio_monitor.py):
   from yamnet_classifier import YamNetClassifier
@@ -25,7 +31,8 @@ CLASS_INDICES = {
     "dog_bark":    [69, 70, 72],
     "clapping":    [58, 62],
     "footsteps":   [48],
-    "talking":     [0, 1, 2, 3, 6, 9, 11],
+    "scream":      [6, 9, 11],       # shout, yell, screaming: "talking" until 2026-12-18
+    "talking":     [0, 1, 2, 3],
     "knocking":    [348, 351, 353, 354],
     "alarm":       [304, 382, 389, 392, 393, 394, 475],
     "explosion":   [420, 430, 460],
@@ -45,11 +52,25 @@ LABEL_META = {
     "dog_bark":    {"desc": "Dog Bark",    "color": "amber"},
     "clapping":    {"desc": "Clapping",    "color": "cyan"},
     "footsteps":   {"desc": "Footsteps",   "color": "lime"},
+    "scream":      {"desc": "Scream",      "color": "red"},
     "talking":     {"desc": "Talking",     "color": "green"},
     "knocking":    {"desc": "Knocking",    "color": "teal"},
     "alarm":       {"desc": "Alarm",       "color": "magenta"},
     "explosion":   {"desc": "Explosion",   "color": "red"},
 }
+
+# ---- Danger: {our label: YAMNet classes}, and the harmless sounds the model confuses with
+# them. Certainty = mark of the danger minus mark of its harmless twins.
+DANGER = (
+    ({"gunshot": [421, 422, 423, 424, 425, 428], "explosion": [420, 429, 430, 460]},
+     [426, 427, 280, 281]),                                     # fireworks, firecracker, thunder
+    ({"glass_break": [435, 437, 463, 464]}, []),
+    ({"siren": [316, 317, 318, 319, 390, 391], "alarm": [304, 382, 389, 392, 393, 394]},
+     [302, 303, 312, 383, 384, 385]),                           # car horns, telephones
+    ({"scream": [6, 9, 11]}, [10, 61, 66]),                     # children at play, cheering
+)
+DANGER_LABELS = {label for kinds, _ in DANGER for label in kinds}
+DANGER_LIMIT = 0.41
 
 YAMNET_INPUT_SIZE = 15600  # 0.975s @ 16kHz
 YAMNET_SR = 16000
@@ -82,6 +103,8 @@ class YamNetClassifier:
 
         # Smoothing buffer: holds (label, confidence) tuples from recent inferences
         self.history = deque(maxlen=SMOOTHING_WINDOW)
+        self.marks = deque(maxlen=SMOOTHING_WINDOW)     # the model's marks for all its classes
+        self.heard = (None, 0.0)        # danger in the last feed_chunk: (label, certainty)
 
         # Cooldown
         self.last_emit = {}
@@ -95,7 +118,9 @@ class YamNetClassifier:
         Feed a chunk of 16kHz audio samples.
         Returns (label, confidence) when enough audio accumulates and
         inference produces a confident result, otherwise (None, 0.0).
+        Afterwards self.heard says whether these windows hold a sound of danger.
         """
+        self.heard = (None, 0.0)
         if not self.available:
             return None, 0.0
 
@@ -120,6 +145,8 @@ class YamNetClassifier:
             # Map to our classes
             result = self._map_scores(scores)
             self.history.append(result)
+            self.marks.append(scores)
+            self.heard = self._danger()
 
             # Advance buffer by hop_size
             for _ in range(HOP_SIZE):
@@ -134,6 +161,18 @@ class YamNetClassifier:
 
         return None, 0.0
 
+    def _danger(self):
+        """The surest sound of DANGER in the last windows, if it reaches the limit."""
+        if len(self.marks) < SMOOTHING_WINDOW:
+            return None, 0.0
+        m, best = np.median(self.marks, axis=0), (None, 0.0)
+        for kinds, twins in DANGER:
+            mark, label = max((m[ids].max(), label) for label, ids in kinds.items())
+            sure = float(mark - (m[twins].max() if twins else 0.0))
+            if sure > best[1]:
+                best = label, sure
+        return best if best[1] >= DANGER_LIMIT else (None, 0.0)
+
     def _infer(self, waveform):
         """Run TFLite inference. Returns scores array of shape (521,)."""
         try:
@@ -147,7 +186,7 @@ class YamNetClassifier:
 
     def _map_scores(self, scores):
         """
-        Map YAMNet 521-class scores to our 11 classes.
+        Map YAMNet 521-class scores to our classes.
         Returns dict of {label: aggregated_confidence}.
         """
         # Find top-5 YAMNet predictions

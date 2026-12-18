@@ -94,8 +94,9 @@ class EventFrames:
         self.dir = event_dir
         self.video = os.path.exists(os.path.join(event_dir, "archive.mp4"))
         if self.video:
-            with open(os.path.join(event_dir, "frames.jsonl")) as f:
-                lines = [json.loads(l) for l in f if l.strip()]
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "edge-node"))
+            from event_archive import read_frames
+            lines = read_frames(event_dir)
             self.pre = [l["k"] for l in lines if l["part"] == "pre"]
             self.post = [l["k"] for l in lines if l["part"] == "post"]
             self.pre_metas = [l for l in lines if l["part"] == "pre"]

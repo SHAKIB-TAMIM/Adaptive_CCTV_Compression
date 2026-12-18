@@ -1,24 +1,14 @@
 """
-audio_monitor.py — Real-time audio event detection.
+audio_monitor.py — sounds from this machine's microphone.
 
-Phase 1 (always active): Simple energy-threshold detector (impulse/sustained_loud).
-  - Calibrates noise floor over 3 seconds.
-  - Uses dB-scale thresholds (20*log10 RMS).
-  - Two high-precision events:
-      * impulse:  RMS dB > floor + 15dB, decays within 300ms
-      * sustained_loud: RMS dB > floor + 10dB for > 600ms
-  - Precision goal: >95%.
+YAMNet (yamnet_classifier) names the sound in 1-second windows. Every sound above
+MIN_EMIT_CONFIDENCE is shown on the dashboard. The sounds of danger (yamnet_classifier.DANGER)
+also reach the camera (on_sound): the node then records at full frame rate for a while
+(camera_manager). One microphone cannot tell where a sound comes from, so no camera is
+turned toward it.
 
-Phase 2 (optional): YAMNet 11-class classifier.
-  - Requires a YAMNet TFLite model path.
-  - Downsampled 22050Hz → 16000Hz audio fed to YAMNet.
-  - Produces fine-grained classes: gunshot, glass_break, car_horn, siren,
-    dog_bark, clapping, footsteps, talking, knocking, alarm, explosion.
-  - YAMNet results take priority; falls back to Phase 1 when unavailable.
-
-Usage:
+Usage (camera_manager --audio starts one per camera, or on its own):
   python audio_monitor.py --server http://localhost:5000 --camera-id camera_0
-  python audio_monitor.py --server http://localhost:5000 --camera-id camera_0 --yamnet-model /tmp/yamnet_model/1.tflite --debug
 """
 import os
 import sys
@@ -53,26 +43,19 @@ if pyaudio is not None:
 else:
     FORMAT = None
 CHANNELS = 1
-RATE = 22050
+RATES = (16000, 22050)   # YAMNet hears 16 kHz; a microphone that refuses it is resampled
 CHUNK = 1024
-FRAME_S = CHUNK / RATE  # ~46ms
 
-# YAMNet resampling: 22050 -> 16000
 try:
-    from yamnet_classifier import YamNetClassifier, LABEL_META as YAMNET_LABELS, CLASS_INDICES
+    from yamnet_classifier import CLASS_INDICES, DANGER_LABELS, LABEL_META as YAMNET_LABELS, YamNetClassifier
     _HAVE_YAMNET = True
 except ImportError:
     YamNetClassifier = None
     YAMNET_LABELS = {}
     CLASS_INDICES = {}
+    DANGER_LABELS = set()
     _HAVE_YAMNET = False
 
-
-# ── PTZ trigger configuration ──────────────────────────────────────────────────
-# Audio event types that should pre-position the PTZ camera (scan wide-angle)
-PTZ_TRIGGER_EVENTS      = {'gunshot', 'explosion', 'alarm', 'siren', 'glass_break'}
-PTZ_TRIGGER_CONFIDENCE  = 0.55   # minimum confidence to trigger PTZ
-PTZ_COOLDOWN_SECONDS    = 15.0   # don't re-trigger PTZ more than once per 15s
 
 class AudioMonitor:
     """Manages PyAudio stream and emits YAMNet audio detection results via Socket.IO."""
@@ -81,7 +64,8 @@ class AudioMonitor:
     COOLDOWN = 5.0
 
     def __init__(self, server_url, camera_id="camera_0", device_index=None, debug=False,
-                 yamnet_model_path=None):
+                 yamnet_model_path=None, on_sound=None):
+        """on_sound(event_type, certainty): called for every sound of danger."""
         self.server_url = server_url.rstrip('/')
         self.camera_id = camera_id
         self.device_index = device_index
@@ -89,6 +73,8 @@ class AudioMonitor:
         self.stream = None
         self.audio = None
         self.debug = debug
+        self.on_sound = on_sound
+        self.rate = RATES[0]
 
         self._start_ts = time.time()
         self._last_emit = {}
@@ -101,7 +87,7 @@ class AudioMonitor:
                 self.yamnet = None
                 print("[audio] YAMNet unavailable")
             else:
-                print("[audio] YAMNet classifier active (11 classes)")
+                print(f"[audio] YAMNet classifier active ({len(CLASS_INDICES)} classes)")
         elif yamnet_model_path:
             print("[audio] YAMNet requested but yamnet_classifier module not found")
 
@@ -173,12 +159,18 @@ class AudioMonitor:
             old_err = _suppress_audio_errors()
             try:
                 self.audio = pyaudio.PyAudio()
-                self.stream = self.audio.open(
-                    format=FORMAT, channels=CHANNELS, rate=RATE,
-                    input=True, input_device_index=self.device_index,
-                    frames_per_buffer=CHUNK,
-                    stream_callback=self._callback,
-                )
+                for self.rate in RATES:
+                    try:
+                        self.stream = self.audio.open(
+                            format=FORMAT, channels=CHANNELS, rate=self.rate,
+                            input=True, input_device_index=self.device_index,
+                            frames_per_buffer=CHUNK,
+                            stream_callback=self._callback,
+                        )
+                        break
+                    except OSError:
+                        if self.rate == RATES[-1]:
+                            raise
             finally:
                 _restore_stderr(old_err)
             self.stream.start_stream()
@@ -211,22 +203,28 @@ class AudioMonitor:
             rms_db = 20.0 * np.log10(max(rms, 1e-10))
             features = {"rms": rms, "rms_db": rms_db}
 
-            # YAMNet only (Phase 1 removed)
             if self.yamnet and (time.time() - self._start_ts) >= self.STARTUP_DELAY:
                 chunk_norm = chunk_raw.astype(np.float32) / 32768.0
-                chunk_16k = self._resample_to_16k(chunk_norm)
+                chunk_16k = chunk_norm if self.rate == 16000 else self._resample_to_16k(chunk_norm)
                 if chunk_16k is not None:
-                    try:
-                        p2_type, p2_conf = self.yamnet.feed_chunk(chunk_16k)
-                        if p2_type and p2_conf >= self.yamnet.conf_threshold:
-                            t = threading.Thread(target=self._emit_event,
-                                                 args=(p2_type, p2_conf, features), daemon=True)
-                            t.start()
-                    except Exception:
-                        pass
+                    self._listen(chunk_16k, features)
         except Exception as e:
             print(f"[audio] Process error: {e}")
         return (in_data, pyaudio.paContinue)
+
+    def _listen(self, chunk_16k, features):
+        """Danger goes to the camera at once and to the dashboard under its own name; what
+        only resembles danger is not shown as danger."""
+        name, sure = self.yamnet.feed_chunk(chunk_16k)
+        danger, certainty = self.yamnet.heard
+        if danger:
+            if self.on_sound:
+                self.on_sound(danger, certainty)
+            name, sure = danger, max(certainty, self.MIN_EMIT_CONFIDENCE)
+        elif name in DANGER_LABELS:
+            return
+        if name and sure >= self.MIN_EMIT_CONFIDENCE:
+            threading.Thread(target=self._emit_event, args=(name, sure, features), daemon=True).start()
 
     MIN_EMIT_CONFIDENCE = 0.45
 
@@ -259,11 +257,6 @@ class AudioMonitor:
             try:
                 self.sio.emit("audio_event", payload)
                 print(f"[audio] [YAMNet] >>> {label} ({confidence:.2f})")
-
-                # ── PTZ pre-positioning trigger ──────────────────────────
-                if (event_type in PTZ_TRIGGER_EVENTS
-                        and confidence >= PTZ_TRIGGER_CONFIDENCE):
-                    self._trigger_ptz(event_type, confidence, now)
                 return
             except Exception:
                 pass
@@ -285,61 +278,11 @@ class AudioMonitor:
             }
             requests.post(f"{self.server_url}/event", json=http_payload, timeout=1)
             print(f"[audio] [YAMNet] >>> {event_type} ({confidence:.2f}) via HTTP")
-
-            # PTZ trigger via HTTP fallback
-            if (event_type in PTZ_TRIGGER_EVENTS
-                    and confidence >= PTZ_TRIGGER_CONFIDENCE):
-                self._trigger_ptz(event_type, confidence, time.time(), use_http=True)
         except Exception as e:
             print(f"[audio] Post error: {e}")
 
-    def _trigger_ptz(self, event_type, confidence, now, use_http=False):
-        """
-        Emit a PTZ pre-positioning command when a dangerous audio event fires.
-
-        The PTZ command tells the camera_manager to:
-          1. Zoom out to wide-angle (to maximise scene coverage)
-          2. Re-scan to last known high-risk zone (or centre)
-
-        The spatial_hint uses the last quadrant estimate from audio localisation
-        if available, otherwise defaults to (0.5, 0.5) = frame centre.
-        """
-        last_ptz = getattr(self, '_last_ptz_ts', 0)
-        if now - last_ptz < PTZ_COOLDOWN_SECONDS:
-            return
-        self._last_ptz_ts = now
-
-        spatial_x = getattr(self, '_last_audio_x', 0.5)
-        spatial_y = getattr(self, '_last_audio_y', 0.5)
-
-        ptz_payload = {
-            "camera_id":    self.camera_id,
-            "action":       "audio_scan",      # camera_manager recognises this
-            "event_type":   event_type,
-            "confidence":   round(confidence, 3),
-            "spatial_x":    spatial_x,         # 0.0=left  1.0=right
-            "spatial_y":    spatial_y,         # 0.0=top   1.0=bottom
-            "zoom_out":     True,              # pre-position = wide first
-            "timestamp":    now,
-        }
-
-        if not use_http and self.sio_connected and self.sio.connected:
-            try:
-                self.sio.emit("ptz_audio_trigger", ptz_payload)
-                print(f"[audio] PTZ pre-position triggered: {event_type} "
-                      f"x={spatial_x:.2f} y={spatial_y:.2f}")
-                return
-            except Exception:
-                pass
-
-        # HTTP fallback
-        try:
-            import requests
-            requests.post(f"{self.server_url}/ptz_trigger", json=ptz_payload, timeout=1)
-            print(f"[audio] PTZ pre-position via HTTP: {event_type}")
-        except Exception as e:
-            print(f"[audio] PTZ trigger error: {e}")
-
+    def stop(self):
+        self.running = False
 
 
 if __name__ == "__main__":

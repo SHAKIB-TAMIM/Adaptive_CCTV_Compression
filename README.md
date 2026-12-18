@@ -1,5 +1,77 @@
 # cctv
 
+A camera node that records less while nothing happens, keeps the full picture around
+an alarm and seals every event clip so that later changes show. How it was measured:
+`docs/REPRODUCIBILITY.md`; every published number: `docs/claims_matrix.md`.
+
+## Running the system
+
+```bash
+./start.sh
+```
+
+```bash
+./stop.sh
+```
+
+`start.sh` starts the server (port 5000), the node for all cameras in
+`configs/cameras.yaml` and the dashboard (http://localhost:3000). `stop.sh` first lets
+the node finish its open event clips (up to 90 s): a clip without its manifest is no
+evidence. Environment variables for `start.sh`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CCTV_RECORD_DIR` | `server/recordings` | continuous video, one folder per camera |
+| `CCTV_EVENT_DIR` | `server/events` | event clips with manifest |
+| `CCTV_KEEP_GB` | `2` | per camera; beyond it the oldest continuous video is deleted, event clips never |
+| `CCTV_CONFIG` | `configs/cameras.yaml` | the cameras |
+| `CCTV_DISCOVER` | `1` | `0`: do not look for phone cameras on the network |
+| `RETENTION_DAYS` | `7` | the server's preview pictures and CSV logs |
+| `EVENT_RETENTION_DAYS` | `30` | event clips on the server |
+
+What is recorded (policy v2, since 2026-12-17):
+
+| State | Stored as | |
+|---|---|---|
+| NORMAL | continuous video, 640 px wide, 2 frames/s | still areas are held: what has not changed is not stored again |
+| ALERT | continuous video, 854 px wide, every frame | the same; goes on for 10 s after the alert ends |
+| CRITICAL | event clip only | every frame at the camera's size, from 15 s before the alarm to 10 s after it |
+
+The network stream is the same video as the recording, packet for packet, so its
+quality is fixed and the dashboard's quality sliders are switched off. They work when
+the node runs without `--record-dir`.
+
+Options of the node itself (`python3 edge-node/camera_manager.py --help`):
+`--policy v1` records as before 2026-12-17, `--risk-model original` uses the hand-set
+alarm rule, `--no-stream` only records, `--archive-encoder x264` makes event clips on
+the processor.
+
+Around the recording:
+
+- **Person numbers.** Everybody in view gets a number, by position and movement
+  (`edge-node/person_tracker.py`). It is not an identity: who comes back later, or
+  appears on another camera, gets a new one. On a crowded campus walkway 98.6 % of a
+  number's boxes showed the same person, and a person kept the number for 67 % of the time.
+- **Camera control.** A camera with a `ptz` entry in `configs/cameras.yaml` (see
+  `edge-node/ptz_controller.py`) follows a person. With a simulated camera, the only test
+  so far, the person was in the middle half of the picture 82 % of the time.
+  While a camera turns, nothing can be held still, so it records more.
+- **Sounds** (`--audio`, off unless asked for). Screams, shots, explosions, breaking
+  glass, alarms and sirens at this machine's microphone keep the camera at least in ALERT
+  for 10 s; they raise no alarm by themselves. On labelled recordings it heard 81 % of the
+  sirens, 72 % of the explosions, 56 % of the breaking glass and 33 % of the shots, and took
+  none of 29 harmless sounds for danger. Screams were not tested.
+
+Tests:
+
+```bash
+for t in evaluation/test_*.py; do python3 "$t" || echo "FAILED: $t"; done
+```
+
+```bash
+(cd server && npm test)
+```
+
 ## Reproducible RQ3 evaluation
 
 Run the focused I420/ROI metric tests before encoding:

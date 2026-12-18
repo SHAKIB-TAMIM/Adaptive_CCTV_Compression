@@ -21,6 +21,24 @@ Models (the "model" field of a settings file):
 In the calibrated models ALERT is "original risk >= 0.30" (activity
 present) and the original 8-frame hysteresis follows each CRITICAL exit.
 
+Alarm rule, version 2 (settings format risk-model-v2, 2026-12-17). The learned
+score is unchanged; three things were wrong with comparing it to one fixed
+threshold, and each has its own optional entry in the settings:
+  gate      CRITICAL needs a detected person or vehicle within the last 2 s.
+            Wind in trees moves pixels, and moving pixels alone could alarm.
+  standout  the threshold follows the camera: what counts is whether a moment
+            stands out from this camera's own last hour. One threshold for all
+            cameras fired 143 times an hour on a busy walkway, and the value
+            that kept a gym quiet missed a third of the incidents.
+  hold_s    10 s, the length of the post-event window: shorter gaps only split
+            one event into several.
+Parameters were chosen on the calibration half of UCF-Crime and two MEVA
+cameras (claims C101); version 1 files run exactly as before.
+
+ALERT has one more cause in both versions when the node passes `moving`
+(motion_regions): something travels through the picture that no detection
+covers, as about half of the vehicles at night.
+
 Per-frame inputs are what the live loop already has: the ROI list, the ROI
 area fraction, the scene-change score, the hour and (learned model only)
 the grey frame. Window lengths (2 s window, 1 s speed lag, hold) become
@@ -37,15 +55,17 @@ and loaded with RiskModel.load(path, fps) or `capture_stream.py
 import collections
 import json
 import math
+import os
 
 import cv2
 import numpy as np
 
-from temporal_policy import (HYSTERESIS_FRAMES, RISK_NORMAL_THRESHOLD,
-                             STATE_ALERT, STATE_CRITICAL, STATE_NORMAL,
-                             RiskStateMachine)
+from temporal_policy import (HYSTERESIS_FRAMES, RISK_ALERT_THRESHOLD,
+                             RISK_NORMAL_THRESHOLD, STATE_ALERT, STATE_CRITICAL,
+                             STATE_NORMAL, RiskStateMachine)
 
 FORMAT = "risk-model-v1"
+FORMAT_V2 = "risk-model-v2"    # + gate, standout (learned model only)
 MODELS = ("original", "orig-tau", "learned")
 WIN_S = 2.0                    # causal feature window
 ANALYSIS_LONG = 320            # long side of the motion-analysis luma (= scene_adaptivity)
@@ -55,6 +75,9 @@ MOTION_KEYS = ("bright", "hcorr", "mot", "fmean", "fp95", "fcoh", "fper", "fper_
 BASE_FEATS = ("npers", "nveh", "nlow", "area", "scene", "mot", "fmean", "fp95", "fcoh",
               "fper", "fper_rel", "mper", "close", "speed", "bchg")
 FEATURES = tuple(f + "_mean" for f in BASE_FEATS) + tuple(f + "_max" for f in BASE_FEATS)
+# what must have been detected within the feature window for a CRITICAL state
+GATES = {"person/vehicle": (FEATURES.index("npers_max"), FEATURES.index("nveh_max")),
+         "person": (FEATURES.index("npers_max"),)}
 
 
 # ── original score (moved verbatim from capture_stream.py) ───────────────
@@ -128,12 +151,14 @@ class MotionFeatures:
         self.size = None
         self.prev_small = self.prev_hist = None
 
-    def update(self, gray, rois):
+    def update(self, gray, rois, small=None):
+        """small: the 320-px luma of `gray` if the caller has it already."""
         h, w = gray.shape
         if self.size is None:
             self.size = small_size(w, h)
         size = self.size
-        small = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        if small is None:
+            small = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
         hist = cv2.calcHist([small], [0], None, [32], [0, 256])
         cv2.normalize(hist, hist)
         fper = fper_rel = mper = 0.0
@@ -274,6 +299,72 @@ class CalibratedStateMachine:
         return self.state, prev
 
 
+class Standout:
+    """The CRITICAL threshold of one camera, following that camera.
+
+    Time is cut into blocks; each block keeps the highest score seen in it.
+    The threshold is the `alarms_per_hour`-th highest block of the last
+    `window_s`, so about that many moments an hour can pass it, and never below
+    `floor` (a quiet camera does not have to fill its budget). While the history
+    is shorter than the window the rank shrinks with it, and before `min_s` of
+    history the floor alone applies. A block is compared with the blocks before
+    it, never with itself: an incident cannot raise the bar it has to pass."""
+
+    def __init__(self, floor, fps, alarms_per_hour=6, window_s=3600.0, block_s=30.0, min_s=600.0):
+        self.floor, self.n = float(floor), max(1, int(round(block_s * fps)))
+        self.full = max(1, int(round(window_s / block_s)))
+        self.rank = float(alarms_per_hour) * window_s / 3600.0
+        self.min_blocks = max(1, int(round(min_s / block_s)))
+        self.blocks = collections.deque(maxlen=self.full)
+        self.threshold = self.floor
+        self._i, self._peak = 0, 0.0
+
+    def update(self, score):
+        """The threshold for this frame; then the frame joins its block."""
+        thr = self.threshold
+        self._peak = max(self._peak, float(score))
+        self._i += 1
+        if self._i >= self.n:
+            self.blocks.append(self._peak)
+            self._i, self._peak = 0, 0.0
+            if len(self.blocks) >= self.min_blocks:
+                k = max(1, int(round(self.rank * len(self.blocks) / self.full)))
+                self.threshold = max(self.floor, sorted(self.blocks, reverse=True)[k - 1])
+        return thr
+
+
+class AlarmRule:
+    """From a frame's score to a state, for the calibrated models: the object
+    gate and the camera's threshold (version 2), then the state machine. The
+    live node and every offline replay run this class."""
+
+    def __init__(self, settings, fps):
+        s = settings
+        self.tau, self.threshold, self.gate_open = float(s["tau"]), float(s["tau"]), True
+        self.gate = GATES[s["gate"]] if s.get("gate") else None
+        self.standout = Standout(s["tau"], fps, **s["standout"]) if s.get("standout") else None
+        self.sm = CalibratedStateMachine(s["tau"], hold_frames(s["hold_s"], fps), s["debounce"])
+
+    def step(self, score, alert, x=None):
+        """x: the frame's window features (FEATURES order), needed by the gate."""
+        if self.gate is not None:
+            self.gate_open = any(x[i] > 0 for i in self.gate)
+            score = score if self.gate_open else 0.0
+        if self.standout is not None:
+            self.threshold = self.standout.update(score)
+            score = score if score >= self.threshold else 0.0
+        return self.sm.step(score, alert)
+
+
+def replay_rule(score, alert, X, rule):
+    """States (0/1/2) over a score sequence. `rule` keeps its state: pass the
+    same object again for the next clip of the same camera."""
+    out = np.empty(len(score), np.int8)
+    for j, (s, a) in enumerate(zip(np.asarray(score, float).tolist(), np.asarray(alert).tolist())):
+        out[j] = STATE_CODE[rule.step(s, a, None if X is None else X[j])[0]]
+    return out
+
+
 def replay(score, alert, fps, tau, hold_s, debounce):
     """States (0/1/2) of the calibrated machine over a score sequence."""
     sm = CalibratedStateMachine(tau, hold_frames(hold_s, fps), debounce)
@@ -293,15 +384,23 @@ def replay_original(risk):
 
 
 # ── settings ─────────────────────────────────────────────────────────────
-def make_settings(name, tau, hold_s, debounce, fps, logistic=None, source=None):
+def make_settings(name, tau, hold_s, debounce, fps, logistic=None, source=None,
+                  gate=None, standout=None):
+    """gate / standout (version 2, learned model only): see the module text.
+    With standout, tau is the floor of the threshold."""
     if name not in ("orig-tau", "learned"):
         raise ValueError(f"no settings for model {name!r}")
-    s = {"format": FORMAT, "model": name, "tau": float(tau), "hold_s": float(hold_s),
+    s = {"format": FORMAT_V2 if gate or standout else FORMAT,
+         "model": name, "tau": float(tau), "hold_s": float(hold_s),
          "debounce": int(debounce), "fps": float(fps),
          "alert_threshold": RISK_NORMAL_THRESHOLD, "hysteresis_frames": HYSTERESIS_FRAMES}
     if name == "learned":
         s["win_s"] = WIN_S
         s["logistic"] = logistic
+    if gate:
+        s["gate"] = gate
+    if standout:
+        s["standout"] = dict(standout)
     if source:
         s["source"] = source
     return s
@@ -317,13 +416,38 @@ def load_settings(path):
     return s
 
 
+# the alarm rule a node runs when no settings file is named, per recording policy
+DEFAULT_RULE = {"v2": os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs",
+                                   "alarm_rule_v2.json")}
+
+
+def settings_for(path, policy, fps):
+    """Rule settings of a node: the named file, "original" = the hand-set rule,
+    nothing named = the policy's own rule. That one was trained at 15 fps, so a
+    camera at another rate gets the hand-set rule (and says so)."""
+    if path:
+        return None if path == "original" else load_settings(path)
+    s = load_settings(DEFAULT_RULE.get(policy))
+    if s and abs(float(fps) - s["fps"]) > 0.1 * s["fps"]:
+        print(f"[risk-model] {s['model']} rule needs {s['fps']:g} fps, this camera runs at {fps:g}: hand-set rule")
+        return None
+    return s
+
+
 def check_settings(s):
     if s.get("model", "original") == "original":
         return
-    if s.get("format") != FORMAT:
-        raise ValueError(f"risk model settings: format {s.get('format')!r}, expected {FORMAT!r}")
+    if s.get("format") not in (FORMAT, FORMAT_V2):
+        raise ValueError(f"risk model settings: format {s.get('format')!r}, expected {FORMAT!r} or {FORMAT_V2!r}")
     if s["model"] not in MODELS:
         raise ValueError(f"unknown risk model {s['model']!r}")
+    v2 = {k: s[k] for k in ("gate", "standout") if s.get(k)}
+    if v2 and (s["format"] != FORMAT_V2 or s["model"] != "learned"):
+        raise ValueError(f"risk model settings: {sorted(v2)} need format {FORMAT_V2!r} and the learned model")
+    if s.get("gate") and s["gate"] not in GATES:
+        raise ValueError(f"risk model settings: unknown gate {s['gate']!r}, expected one of {sorted(GATES)}")
+    if s.get("standout"):
+        Standout(s["tau"], 15.0, **s["standout"])        # parameter name check
     if (s.get("alert_threshold") != RISK_NORMAL_THRESHOLD
             or s.get("hysteresis_frames") != HYSTERESIS_FRAMES):
         raise ValueError("risk model settings: ALERT threshold / hysteresis differ from "
@@ -354,8 +478,7 @@ class RiskModel:
         if self.name == "original":
             self._sm = RiskStateMachine()
             return
-        self._sm = CalibratedStateMachine(s["tau"], hold_frames(s["hold_s"], self.fps),
-                                          s["debounce"])
+        self._sm = AlarmRule(s, self.fps)
         if self.name == "learned":
             # flow and motion features are per analysed-frame step, so the
             # loop must run at the rate the model was calibrated at
@@ -371,31 +494,49 @@ class RiskModel:
     def load(cls, path=None, fps=15.0):
         return cls(load_settings(path), fps)
 
+    @property
+    def threshold(self):
+        """What the score is compared with now (follows the camera in version 2)."""
+        return RISK_ALERT_THRESHOLD if self.name == "original" else self._sm.threshold
+
+    @property
+    def alarm_score(self):
+        """The number that decides about CRITICAL against `threshold`, for display:
+        the score, 0 while the gate sees no person or vehicle."""
+        return self.score if self.name == "original" or self._sm.gate_open else 0.0
+
     def describe(self):
         if self.name == "original":
             return "original (risk_score + RiskStateMachine)"
         s = self.settings
-        return (f"{self.name} tau={s['tau']:.4g} hold={s['hold_s']:g}s debounce={s['debounce']} "
+        extra = f"gate={s['gate']} " if s.get("gate") else ""
+        if s.get("standout"):
+            extra += f"budget={s['standout'].get('alarms_per_hour', 6):g} alarms/h "
+        return (f"{self.name} tau={s['tau']:.4g} hold={s['hold_s']:g}s debounce={s['debounce']} {extra}"
                 f"(calibrated at {s.get('fps', 0):g} fps)")
 
-    def step(self, rois, area, hour, scene, gray=None, extra_risk=0.0):
+    def step(self, rois, area, hour, scene, gray=None, extra_risk=0.0, moving=False, small=None):
         """extra_risk: a non-negative term added to the original risk before
         its 1.0 cap (camera_manager's audio term). It feeds ALERT and the
-        original / orig-tau score; the learned score is video-only."""
+        original / orig-tau score; the learned score is video-only.
+        moving: an object travels through the picture that no detection covers
+        (motion_regions): at least ALERT, never CRITICAL.
+        small: the 320-px luma, if the caller has it already."""
         risk = risk_score(rois, area, hour, scene)
         if extra_risk:
             risk = min(risk + extra_risk, 1.0)
         if self._lr is not None:
             if gray is None:
                 raise ValueError("the learned risk model needs the grey frame")
-            self.motion = self._motion.update(gray, rois)
+            self.motion = self._motion.update(gray, rois, small)
             self.x = self._feats.update([roi_box(r) for r in rois], area, scene, self.motion)
             score = self._lr(self.x)
         else:
             score = risk
         if self.name == "original":
-            state, prev = self._sm.step(risk)
+            # `moving` lifts the state to ALERT by lifting the risk to its threshold
+            state, prev = self._sm.step(max(risk, RISK_NORMAL_THRESHOLD) if moving else risk)
         else:
-            state, prev = self._sm.step(score, risk >= RISK_NORMAL_THRESHOLD)
+            state, prev = self._sm.step(score, risk >= RISK_NORMAL_THRESHOLD or bool(moving), self.x)
         self.risk, self.score, self.state = risk, score, state
         return state, prev

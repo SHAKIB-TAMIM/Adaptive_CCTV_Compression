@@ -4,7 +4,10 @@ Scene adaptivity for static-camera CCTV compression (W2).
 
 Provides:
   * global-motion estimation (phase correlation on downscaled luma) to decide
-    automatically whether a camera is STATIC or MOVING;
+    automatically whether a camera is STATIC or MOVING. Limits (C93): it compares
+    neighbouring samples only, so slow drift and forward motion (a driving car)
+    pass as static, and a crowd that fills the frame counts as moving. To check
+    a scene properly, use camera_motion_check.py;
   * a MOG2-based foreground/motion model with motion-coverage statistics and
     per-window motion bounding boxes (usable as extra LOW-priority ROIs);
   * a temporal-median background estimate (ring buffer), the building block

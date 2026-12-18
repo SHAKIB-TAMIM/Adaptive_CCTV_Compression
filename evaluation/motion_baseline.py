@@ -65,7 +65,10 @@ Usage:
       --det-dir experiments/phase2_w2w3_20261116/event_recall --out experiments/motion_baseline_20261207
 With --meva alone (no --ucf) there are no incidents: only the storage on the
 MEVA clips (and the motion segments per hour) is reported, with no coverage
-and no theta selection.
+and no theta selection. Per-state rates differ between cameras (a stored
+ALERT second costs 0.21 of uniform on the corridor, 0.34 in the gym), so
+--rates <summary.json>:<camera> takes them from a camera's own long run; the
+default stays the corridor's, as the protocol fixed them.
 """
 
 import argparse
@@ -388,14 +391,22 @@ def main():
                    help="calibrated risk model settings (risk_model_<name>.json)")
     p.add_argument("--videos", choices=("all", "cal", "test"), default="all",
                    help="UCF videos: all, or one half of risk_calibration's split")
+    p.add_argument("--rates", default="", metavar="SUMMARY:CAMERA",
+                   help="per-state storage rates from this w3_meva_summary.py file and camera "
+                        "(default: the corridor's, as fixed in the protocol)")
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    rates = rc.meva_rates()[RATE_CAM][RATE_ARM]
+    rate_cam = RATE_CAM
+    if a.rates:
+        path, rate_cam = a.rates.rsplit(":", 1)
+        rates = json.loads(Path(path).read_text())[rate_cam]["arms"][RATE_ARM]["rate_vs_uniform_by_state"]
+    else:
+        rates = rc.meva_rates()[RATE_CAM][RATE_ARM]
     models = {"original": None}
     for f in a.settings:
         models[Path(f).stem.replace("risk_model_", "")] = json.loads(Path(f).read_text())
     res = {"protocol": {"thetas": THETAS, "buffers": BUFFERS, "move_thr": MOVE_THR,
-                        "loop_fps": LOOP_FPS, "rates": {"camera": RATE_CAM, "arm": RATE_ARM, **rates}},
+                        "loop_fps": LOOP_FPS, "rates": {"camera": rate_cam, "arm": RATE_ARM, **rates}},
            "settings": a.settings, "videos": a.videos}
     sts, vids = load_streams(a.ucf, a.meva, models)
     if a.videos != "all":

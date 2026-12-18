@@ -30,6 +30,8 @@ for matched-quality rate ladders (BD-rate).
 QP-offset mapping (task 2.3):
   HIGH priority   -> --q-high   (default -0.30)
   MEDIUM priority -> --q-med    (default -0.15)
+  "protect"       -> 0 (normal quality): moving areas no detection covers
+                     (motion_regions.py), merged apart from the detections
   background      -> --q-bg     (default +0.25), applied as a full-frame
                      region appended after the ROI regions.
 
@@ -121,12 +123,20 @@ def merge_boxes(boxes, max_regions, pad, width, height, min_size):
     return rects
 
 
+def merge_layers(boxes, max_regions, pad, width, height, min_size):
+    """Detections first, then the "protect" boxes, each layer merged on its
+    own: the first region that covers a block sets its offset."""
+    det = [b for b in boxes if b.get("priority") != "protect"]
+    mov = [b for b in boxes if b.get("priority") == "protect"]
+    return ((merge_boxes(det, max_regions, pad, width, height, min_size) if det else [])
+            + (merge_boxes(mov, max_regions, pad, width, height, min_size) if mov else []))
+
+
 def addroi_chain(rects, args, order):
     """Build the addroi filter chain. `order` = 'roi_first' or 'bg_first'."""
     roi_filters = []
     for x1, y1, x2, y2, pr in rects:
-        key = PRIORITY_OFFSET_KEY.get(pr) or "q_med"
-        q = getattr(args, key)
+        q = 0 if pr == "protect" else getattr(args, PRIORITY_OFFSET_KEY.get(pr) or "q_med")
         roi_filters.append(
             f"addroi=x={x1}:y={y1}:w={x2 - x1}:h={y2 - y1}:qoffset={q}")
     bg = f"addroi=x=0:y=0:w=iw:h=ih:qoffset={args.q_bg}"
@@ -149,7 +159,8 @@ def rate_codec_args(args, gop):
     if getattr(args, "preset", None):
         cmd += ["-preset", args.preset]
     if args.codec == "libx265":
-        cmd += ["-x265-params", "scenecut=0:open-gop=0:log-level=error"]
+        extra = getattr(args, "x265_extra", None)
+        cmd += ["-x265-params", "scenecut=0:open-gop=0:log-level=error" + (f":{extra}" if extra else "")]
     else:
         cmd += ["-sc_threshold", "0"]
     return cmd
@@ -165,8 +176,8 @@ def encode_graph(args, width, height, fps, n_frames, frames_boxes, gop, tmp):
     for i in range(n_win):
         a, b = i * win, min((i + 1) * win, n_frames)
         boxes = [bx for f in range(a, b) for bx in frames_boxes[f]]
-        rects = merge_boxes(boxes, args.max_regions, args.pad, width, height,
-                            args.min_size) if boxes else []
+        rects = merge_layers(boxes, args.max_regions, args.pad, width, height,
+                             args.min_size)
         # Empty windows still get ROI side data: a full-frame region with
         # qoffset 0 (no QP change) unless --bg-when-empty asks for the
         # background offset. Mixing frames with and without ROI side data

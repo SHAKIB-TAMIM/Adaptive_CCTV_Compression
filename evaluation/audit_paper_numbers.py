@@ -3,13 +3,16 @@
 
     python3 evaluation/audit_paper_numbers.py [--paper paper] [--claims docs/claims_matrix.md]
                                               [--out experiments/audit_<date>/audit.md]
+                                              [--files chapter12.tex ...]   # instead of the paper
 
 Each sentence of the paper is split into numbers. A number is traced when it
 appears in a claims-matrix row the sentence's paragraph cites (C<n>), or else
 anywhere in the matrix; a rounded paper value matches a more precise matrix
 value (10.3 <- 10.28). Integers below 13 and LaTeX layout numbers are not
-audited. The report lists the untraced numbers with their context, for a
-manual check; exit status 1 if any number is untraced and not listed in
+audited. Rows marked "**superseded by C<n>" in their claim cell and the Demoted
+list do not count: a number found only there is reported as superseded, like an
+untraced one. The report lists these numbers with their context, for a manual
+check; exit status 1 if any number is untraced and not listed in
 --accept (a file of "<file>:<number>  # reason" lines).
 """
 import argparse
@@ -53,14 +56,20 @@ def clean(tex):
 
 
 def claim_rows(path):
-    rows, allnums = {}, []
+    rows, allnums, old = {}, [], []
+    demoted = False
     for line in open(path, encoding="utf-8"):
-        m = re.match(r"\|\s*C(\d+)\s*\|", line)
+        if line.startswith("## "):
+            demoted = line.startswith("## Demoted")
+        m = re.match(r"\|\s*C(\d+)\s*\|([^|]*)\|", line)
         nums = [(v, dec) for _, v, dec in numbers(line.replace("\u2009", " "))]
+        if demoted or (m and "**superseded by C" in m.group(2)):
+            old.extend(nums)
+            continue
         if m:
             rows[int(m.group(1))] = nums
         allnums.extend(nums)
-    return rows, allnums
+    return rows, allnums, old
 
 
 def traced(v, dec, pool):
@@ -78,15 +87,16 @@ def main():
     p.add_argument("--claims", default="docs/claims_matrix.md")
     p.add_argument("--out", default="experiments/audit_20261207/audit.md")
     p.add_argument("--accept", default="experiments/audit_20261207/accepted.txt")
+    p.add_argument("--files", nargs="+", help="audit these .tex files instead of the paper")
     a = p.parse_args()
-    rows, allnums = claim_rows(a.claims)
+    rows, allnums, old = claim_rows(a.claims)
     accepted = set()
     if os.path.exists(a.accept):
         for line in open(a.accept):
             line = line.split("#")[0].strip()
             if line:
                 accepted.add(line)
-    files = [f"{a.paper}/main.tex"] + sorted(glob.glob(f"{a.paper}/sections/*.tex"))
+    files = a.files or [f"{a.paper}/main.tex"] + sorted(glob.glob(f"{a.paper}/sections/*.tex"))
     report, n_all, n_cited, n_matrix, untraced = [], 0, 0, 0, []
     for f in files:
         tex = open(f, encoding="utf-8").read()
@@ -110,6 +120,8 @@ def main():
                     ctx = re.sub(r"\s+", " ", body)
                     i = ctx.find(raw.lstrip("-"))
                     snippet = ctx[max(0, i - 70): i + 50].strip()
+                    if traced(v, dec, old):
+                        snippet = "[SUPERSEDED] " + snippet
                     untraced.append((key, key in accepted, snippet))
     report.append(f"# Paper number audit\n\nNumbers audited: {n_all}; traced to a cited claims row: "
                   f"{n_cited}; traced elsewhere in the matrix: {n_matrix}; untraced: {len(untraced)} "

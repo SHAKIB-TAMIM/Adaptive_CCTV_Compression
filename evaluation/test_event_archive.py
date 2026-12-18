@@ -22,8 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "edge-node"))
 sys.path.insert(0, HERE)
 
-from event_archive import (CLIP, EVENT, FRAMES, EventArchive, EvidenceRecorder,  # noqa: E402
-                           onset_union_seconds, verify_archive, verify_content, verify_onset)
+from event_archive import (ARCHIVE_ENCODERS, CLIP, EVENT, FRAMES, PACKED, EventArchive,  # noqa: E402
+                           EvidenceRecorder, onset_union_seconds, pack, read_frames, verify_archive,
+                           verify_content, verify_onset)
 from temporal_policy import TimeWindowBuffer  # noqa: E402
 from forensic_chain import collect_event_files, verify_event, write_manifest  # noqa: E402
 
@@ -154,25 +155,22 @@ def test_failed_encoder_never_blocks_the_loop():
 
 
 def test_crash_leaves_decodable_prefix():
-    """Fragmented MP4: killing the encoder mid-event keeps the complete
-    fragments (2 s GOPs) decodable."""
-    d = tempfile.mkdtemp(prefix="evarc_crash_")
-    arc = EventArchive.__new__(EventArchive)      # only to build the real command line
-    arc.fps, arc.w, arc.h = FPS, W, H
-    arc.enc = {"codec": "libx264", "crf": 18, "preset": "veryfast", "gop_s": 2.0}
-    path = os.path.join(d, CLIP)
-    p = subprocess.Popen(arc._cmd(path), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    for f in _frames(75):                         # 2.5 GOPs of 30 frames
-        p.stdin.write(f.tobytes())
-    p.stdin.flush()
-    time.sleep(3)                                 # let the encoder emit fragments
-    p.send_signal(signal.SIGKILL)
-    p.wait()
-    cap = cv2.VideoCapture(path)
-    n = 0
-    while cap.read()[0]:
-        n += 1
-    assert n >= 30, f"only {n} frames decodable after a crash"
+    """Fragmented MP4: an encoder killed in the middle of an event leaves the complete
+    fragments (2 s GOPs) decodable, also in a clip that is being sent."""
+    v2 = ARCHIVE_ENCODERS["x264"]
+    for name, enc, to in (("v1", None, None), ("v2", v2, None), ("sent", v2, "udp://127.0.0.1:9?pkt_size=1316")):
+        d = os.path.join(tempfile.mkdtemp(prefix="evarc_crash_"), name)
+        arc = EventArchive(d, {"event_id": name}, fps=FPS, size=(W, H), encoder=enc, send_to=to)
+        for i, f in enumerate(_frames(75)):               # 2.5 GOPs of 30 frames
+            arc.add(f, {"frame_id": i, "t": i / FPS, "rois": []}, "post")
+        time.sleep(3)                                     # let the encoder emit fragments
+        pid = subprocess.run(["pgrep", "-f", os.path.join(d, CLIP)], capture_output=True, text=True).stdout.split()
+        assert len(pid) == 1, pid
+        os.kill(int(pid[0]), signal.SIGKILL)
+        arc.close()
+        assert arc.join(30) and arc.status != "complete", arc.status
+        n = len(_decode_all(os.path.join(d, CLIP)))
+        assert n >= 30, f"{name}: only {n} frames decodable after a crash"
 
 
 def _decode_all(path):
@@ -266,10 +264,11 @@ def test_legacy_jpeg_layout_manifest_unchanged():
 
 
 def _run_recorder(root, onset_frames, n, fps=10, pre_s=3.0, post_s=2.0, max_s=300.0,
-                  t0=1.0e9, stall=None, tag=""):
+                  t0=1.0e9, stall=None, tag="", critical=(), open_at=None):
     """The node's call order at `fps`: onset() on an onset frame, then
     frame() for every frame, then the frame joins the pre-event buffer.
-    stall = (i, s): the loop stalls s seconds before frame i; frame ids
+    critical: frames at which the state is CRITICAL; open_at: list that gets
+    the open archive's id after each frame. stall = (i, s): the loop stalls s seconds before frame i; frame ids
     start at 1 (as after a node restart), times at t0."""
     small = [np.full((36, 64, 3), (7 * i) % 256, np.uint8) for i in range(n)]
     rec = EvidenceRecorder(root, "cam", pre_s, post_s, fps, max_s=max_s)
@@ -282,7 +281,9 @@ def _run_recorder(root, onset_frames, n, fps=10, pre_s=3.0, post_s=2.0, max_s=30
             ev = {"event_id": f"event{tag}_{i}_cam", "onset_frame_id": i + 1, "onset_t": t,
                   "risk": 0.9}
             ids[ev["event_id"]] = rec.onset(ev, buf, (64, 36), t)
-        rec.frame(small[i], meta, t)
+        rec.frame(small[i], meta, t, critical=i in critical)
+        if open_at is not None:
+            open_at.append(rec.recording)
         buf.append(t, {"frame": small[i], **meta})
     rec.close()
     assert not rec.join(120), "encode did not finish"
@@ -345,6 +346,200 @@ def test_recorder_continues_long_episodes():
         assert ok, rep
     conts = [json.load(open(os.path.join(root, d, EVENT)))["continues"] for d in dirs if "_part" in d]
     assert all(c in dirs for c in conts), conts
+
+
+def test_window_lasts_as_long_as_critical():
+    """Policy v2 stores an event only here, so the clip may not end while the
+    state is CRITICAL; also when the episode is longer than one archive."""
+    root, seen = tempfile.mkdtemp(prefix="evrec_"), []
+    ids = _run_recorder(root, {50}, 160, critical=range(50, 121), open_at=seen)
+    doc = json.load(open(os.path.join(root, "event_50_cam", EVENT)))
+    fids = [json.loads(x)["frame_id"] for x in open(os.path.join(root, "event_50_cam", FRAMES))]
+    # CRITICAL until frame 120, the 2 s window had ended at 70: one more frame closes it
+    assert seen[49] is None and seen[50:121] == ["event_50_cam"] * 71 and seen[121] is None, seen
+    assert fids[-1] == 122 and fids == list(range(fids[0], 123)) and not doc.get("truncated"), doc
+    assert verify_onset(root, "event_50_cam")[0] and len(ids) == 1
+    # the window outlasts a short CRITICAL state as before
+    root, seen = tempfile.mkdtemp(prefix="evrec_"), []
+    _run_recorder(root, {50}, 160, critical=range(50, 55), open_at=seen)
+    assert seen[69] and seen[70] is None and seen[71] is None, seen[60:80]
+    # 12 s CRITICAL with at most 4 s per archive: parts, no frame missing or stored twice
+    root, seen = tempfile.mkdtemp(prefix="evrec_"), []
+    _run_recorder(root, {50}, 200, max_s=4.0, critical=range(50, 171), open_at=seen)
+    parts = sorted(os.listdir(root), key=lambda d: json.load(open(os.path.join(root, d, EVENT)))["archive_id"])
+    fids = sorted(json.loads(x)["frame_id"] for d in parts for x in open(os.path.join(root, d, FRAMES)))
+    assert len(parts) >= 3 and fids == list(range(fids[0], 173)), (parts, fids[:3], fids[-3:])
+    assert all(seen[50:171]) and seen[172] is None
+
+
+def test_gpu_encoder_falls_back_to_x264():
+    """No usable graphics chip: the same frames go to x264, none is lost, the
+    event says so, and the next archives do not try again."""
+    broken = dict(ARCHIVE_ENCODERS["gpu"], device="/dev/dri/no_such_device")
+    for n in (10, 60):                          # ends before / after the first REFEED frames
+        root = tempfile.mkdtemp(prefix="evgpu_")
+        d, frames = os.path.join(root, "event_1_cam"), _frames(n)
+        arc = _archive(d, 5, n - 5, frames, encoder=broken)
+        assert arc.status == "complete" and arc.fell_back, (arc.status, arc.error)
+        doc = json.load(open(os.path.join(d, EVENT)))
+        assert doc["encoder"]["codec"] == "libx264" and doc["encoder"]["fell_back"], doc["encoder"]
+        lines = read_frames(d)
+        assert [x["frame_id"] for x in lines] == [1000 + i for i in range(n)] and [x["k"] for x in lines] == list(range(n))
+        assert verify_archive(d)[0]
+    rec = EvidenceRecorder(tempfile.mkdtemp(prefix="evgpu_"), "cam", 1.0, 1.0, 10, encoder=broken)
+    f, arcs = np.zeros((90, 160, 3), np.uint8), []
+    for i in range(80):
+        if i in (10, 50):
+            rec.onset({"event_id": f"event_{i}", "onset_frame_id": i, "onset_t": float(i) / 10}, [], (160, 90), i / 10)
+            arcs.append(rec.archives[-1])
+        rec.frame(f, {"frame_id": i, "t": i / 10, "rois": []}, i / 10)
+        if i == 45:
+            assert arcs[0].join(60)
+    rec.close()
+    rec.join(60)
+    assert arcs[0].fell_back and arcs[1].fell_back is None
+    assert [a.enc["codec"] for a in arcs] == ["libx264"] * 2 and [a.status for a in arcs] == ["complete"] * 2
+
+
+def test_gpu_clip_decodes_to_the_same_frames():
+    if not os.path.exists(ARCHIVE_ENCODERS["gpu"]["device"]):
+        print("      no graphics device, skipped")
+        return
+    d = os.path.join(tempfile.mkdtemp(prefix="evgpu_"), "event_2_cam")
+    frames = _frames(60)
+    arc = _archive(d, 20, 40, frames, encoder=ARCHIVE_ENCODERS["gpu"])
+    if arc.fell_back:
+        print(f"      graphics chip cannot encode here ({arc.fell_back}), skipped")
+        return
+    cap, err = cv2.VideoCapture(os.path.join(d, CLIP)), []
+    for f in frames:
+        ok, o = cap.read()
+        assert ok
+        err.append(float(np.mean((o.astype(float) - f) ** 2)))
+    assert not cap.read()[0] and 10 * np.log10(255 ** 2 / np.mean(err)) > 34, np.mean(err)
+    assert verify_archive(d)[0] and verify_content(d)["verdict"] == "exact"
+    # its re-encoded copy still matches the signatures taken before the encoder
+    assert verify_content(d, always_content=True)["verdict"] in ("exact", "content_intact")
+
+
+def test_fine_signatures_round_trip():
+    """Policy v2 clips: cell means of the three planes, stored as differences to
+    the frame before; the old signature is untouched for v1 clips."""
+    import perceptual_hash as ph
+    from i420 import I420
+    d, frames, conv = os.path.join(tempfile.mkdtemp(prefix="evsig_"), "event_3_cam"), _frames(25), I420(W, H)
+    _archive(d, 10, 15, frames, encoder=ARCHIVE_ENCODERS["x264"])
+    texts = [x["sig"] for x in read_frames(d)]
+    assert json.load(open(os.path.join(d, EVENT)))["signature"] == ph.FINE
+    want, rec = np.stack([ph.fine_signature(conv(f)) for f in frames]), ph.recorded(texts, ph.FINE)
+    assert rec.shape == want.shape == (25, 64 * 64 + 2 * 32 * 32) and np.array_equal(rec[0], want[0])
+    off = np.abs(rec.astype(int) - want)        # a change of one grey level is not recorded
+    assert off.max() == ph.HOLD and np.array_equal(rec[1:][off[1:] > 0], rec[:-1][off[1:] > 0])
+    P = ph.fine_planes(want)                    # the cells are the planes' means
+    exact = cv2.resize(conv(frames[3])[:H], (64, 64), interpolation=cv2.INTER_AREA)
+    assert np.abs(P["Y"][3].astype(int) - exact).max() <= 4
+    v1 = os.path.join(tempfile.mkdtemp(prefix="evsig_"), "event_4_cam")
+    _archive(v1, 5, 5, frames)
+    assert json.load(open(os.path.join(v1, EVENT)))["signature"] == ph.VERSION
+    size = [os.path.getsize(os.path.join(*x)) / n for x, n in (((d, PACKED), 25), ((v1, FRAMES), 10))]
+    print(f"      side file: {size[0]:.0f} bytes per frame instead of {size[1]:.0f}")
+
+
+def test_packed_list_of_frames():
+    """Policy v2 clips: the list of frames is plain while the event runs (a power
+    cut leaves its lines) and gzipped at its end; every check reads both."""
+    d = os.path.join(tempfile.mkdtemp(prefix="evgz_"), "event_6_cam")
+    arc = EventArchive(d, {"event_id": "event_6_cam", "camera_id": "test"}, fps=FPS, size=(W, H),
+                       encoder=ARCHIVE_ENCODERS["x264"])
+    for i, f in enumerate(_frames(20)):
+        arc.add(f, _meta(i), "post")
+    while arc.written["post"] < 20:
+        time.sleep(0.01)
+    assert sorted(f for f in os.listdir(d) if f.startswith(FRAMES)) == [FRAMES]
+    arc.close()
+    assert arc.join(60) and sorted(os.listdir(d)) == sorted([CLIP, EVENT, PACKED, "manifest.json"]), os.listdir(d)
+    assert [x["frame_id"] for x in read_frames(d)] == [1000 + i for i in range(20)]
+    assert json.load(open(os.path.join(d, EVENT)))["files"] == [CLIP, PACKED, EVENT]
+    man = json.load(open(os.path.join(d, "manifest.json")))
+    assert [c["file"] for c in man["chain"]] == sorted([CLIP, EVENT, PACKED]), man["chain"]
+    assert verify_archive(d)[0] and verify_content(d)["verdict"] == "exact"
+    # one value changed and packed again
+    lines = read_frames(d)
+    t = os.path.join(tempfile.mkdtemp(prefix="evgz_"), FRAMES)
+    for k, want in ((None, "exact"), (3, "tampered")):
+        if k is not None:
+            lines[k]["risk"] = 0.01
+        open(t, "w").write("".join(json.dumps(x) + "\n" for x in lines))
+        pack(t, t + ".gz")
+        assert verify_content(d, overrides={PACKED: t + ".gz"})["verdict"] == want
+    shutil.copy(t + ".gz", os.path.join(d, PACKED))
+    ok, rep = verify_archive(d)
+    assert not ok and PACKED in rep["error"], rep
+
+
+def test_fine_content_tier_sees_small_faint_and_coloured_edits():
+    import perceptual_hash as ph
+    if not os.path.exists(ph.FINE_RULE):
+        raise AssertionError("configs/content_rule_v3.json is missing (evaluation/forensics_v3.py --stage dev)")
+    d = tempfile.mkdtemp(prefix="evfine_")
+    ev = os.path.join(d, "event_5_cam")
+    _archive(ev, 40, 30, encoder=ARCHIVE_ENCODERS["x264"])
+    dec = _decode_all(os.path.join(ev, CLIP))
+    assert verify_content(ev)["verdict"] == "exact"
+    assert verify_content(ev, always_content=True)["content"]["intact"]
+    for name, kw in (("crf32", {"crf": 32}), ("half", {"crf": 28, "scale": "scale=320:180"})):
+        r = verify_content(ev, clip=_encode(dec, os.path.join(d, name + ".mp4"), **kw))
+        assert r["verdict"] == "content_intact", (name, r["content"]["altered"][:2])
+
+    def forged(change, name):
+        f = [x.copy() for x in dec]
+        for k in range(10, 25):
+            change(f[k])
+        return verify_content(ev, clip=_encode(f, os.path.join(d, name + ".mp4")))["content"]
+
+    def paint(x0, y0, x1, y1, add):
+        def change(f):
+            f[y0:y1, x0:x1] = np.clip(f[y0:y1, x0:x1].astype(int) + np.array(add), 0, 255).astype(np.uint8)
+        return change, (x0 / W, y0 / H, x1 / W, y1 / H)
+
+    # 0.1 % of the picture 45 levels brighter; 1.4 % only 12 levels; 1.4 % of it recoloured at the same brightness
+    for name, (change, r) in {"small": paint(500, 60, 520, 72, (45, 45, 45)), "faint": paint(60, 250, 140, 290, (12, 12, 12)),
+                              "colour": paint(60, 250, 140, 290, (60, -22, 20))}.items():
+        c = forged(change, name)
+        hit = [a for a in c["altered"] if any(x0 < r[2] and x1 > r[0] and y0 < r[3] and y1 > r[1]
+                                              for x0, y0, x1, y1 in a["areas"])]
+        assert {a["k"] for a in hit} >= set(range(12, 23)), (name, [a["k"] for a in hit])
+        assert all(7 <= a["k"] <= 27 for a in c["altered"]), (name, [a["k"] for a in c["altered"]])
+        assert name != "colour" or any("colour" in a["changed"] for a in hit)
+    c = verify_content(ev, clip=_encode(dec[:30] + dec[35:], os.path.join(d, "del.mp4")))["content"]
+    assert c["deleted"] == [[30, 34]] and not c["inserted"], c
+    c = verify_content(ev, clip=_encode(dec[:50] + dec[0:4] + dec[50:], os.path.join(d, "ins.mp4")))["content"]
+    assert c["inserted"] == [[50, 53]] and not c["deleted"], c
+    tint = verify_content(ev, clip=_encode([np.clip(f.astype(int) + (60, 0, 0), 0, 255).astype(np.uint8) for f in dec],
+                                           os.path.join(d, "tint.mp4")))
+    assert tint["verdict"] == "tampered" and len(tint["content"]["globally_adjusted"]) > 50
+    doc = os.path.join(d, "event.json")
+    open(doc, "w").write(open(os.path.join(ev, EVENT)).read().replace('"camera_id": "test"', '"camera_id": "other"'))
+    assert verify_content(ev, overrides={EVENT: doc})["verdict"] == "tampered"
+
+
+def test_long_event_does_not_fill_the_memory():
+    """Encoder slower than the camera: the capture loop waits, the backlog stays
+    below the pre-event buffer + max_wait_s, and every frame is recorded."""
+    root, fps = tempfile.mkdtemp(prefix="evlong_"), 10
+    rec = EvidenceRecorder(root, "cam", 1.0, 1.0, fps, encoder=ARCHIVE_ENCODERS["x264"], max_wait_s=1.0)
+    f, most = np.zeros((90, 160, 3), np.uint8), 0
+    rec.onset({"event_id": "event_1", "onset_frame_id": 0, "onset_t": 0.0}, [], (160, 90), 0.0)
+    arc, real = rec.archives[0], rec.archives[0]._pixels
+    arc._pixels = lambda x: (time.sleep(0.02), real(x))[1]          # 50 frames a second at most
+    t0 = time.time()
+    for i in range(120):
+        rec.frame(f, {"frame_id": i, "t": i / fps, "rois": []}, i / fps, critical=True)
+        most = max(most, arc.pending())
+    assert most <= 21 and rec.held_s > 0.5, (most, rec.held_s)
+    rec.close()
+    assert rec.join(60) == [] and arc.written["post"] == 120 and verify_archive(arc.dir)[0]
+    print(f"      at most {most} frames waited, the loop {rec.held_s:.1f} of {time.time() - t0:.1f} s")
 
 
 def test_onset_union_seconds():
