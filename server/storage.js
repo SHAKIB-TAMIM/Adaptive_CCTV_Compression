@@ -1,8 +1,15 @@
 const fs = require("fs");
 const path = require("path");
 
-const RECORDINGS_DIR = path.join(__dirname, "recordings");
-const RETENTION_DAYS = 7;
+// Preview pictures of cameras whose node does not record by itself. A node that
+// records (start.sh, --record-dir) stores its own video in
+// recordings/<camera>/ (segments.jsonl, see playback.js) and nothing is saved here:
+// one JPEG per frame was about 60 GB a day for one camera.
+const RECORDINGS_DIR = process.env.CCTV_RECORD_DIR || path.join(__dirname, "recordings");
+const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 7);
+const SAVE_EVERY_MS = 1000;
+const lastSaved = {};          // camera -> time of the last saved picture
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
@@ -10,33 +17,41 @@ function ensureDir(dir) {
   }
 }
 
-function saveFrame(msg) {
-  const cameraId = msg.camera_id || "camera_0";
-  const date = new Date(msg.timestamp * 1000)
-    .toISOString()
-    .slice(0, 10);
+/** Add one item to a JSON array on disk without reading it. */
+function appendToArray(file, item) {
+  const text = JSON.stringify(item);
+  if (!fs.existsSync(file) || fs.statSync(file).size < 4) {
+    fs.writeFileSync(file, `[\n${text}\n]`);
+    return;
+  }
+  const fd = fs.openSync(file, "r+");
+  try {
+    fs.writeSync(fd, `,\n${text}\n]`, fs.fstatSync(fd).size - 2);   // over the closing "\n]"
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
+function saveFrame(msg) {
+  if (msg.recorded || !msg.vis_frame) return;
+  const cameraId = String(msg.camera_id || "camera_0").replace(/[^A-Za-z0-9_-]/g, "_");
+  const now = msg.timestamp * 1000;
+  if (Math.abs(now - (lastSaved[cameraId] || 0)) < SAVE_EVERY_MS) return;
+  lastSaved[cameraId] = now;
+
+  const date = new Date(now).toISOString().slice(0, 10);
   const baseDir = path.join(RECORDINGS_DIR, cameraId, date);
   const frameDir = path.join(baseDir, "frames");
   ensureDir(frameDir);
 
   const frameId = msg.frame_id.toString().padStart(8, "0");
+  fs.writeFileSync(
+    path.join(frameDir, `frame_${frameId}.jpg`),
+    Buffer.from(msg.vis_frame, "base64")
+  );
 
-  if (msg.vis_frame) {
-    const bgBuffer = Buffer.from(msg.vis_frame, "base64");
-    fs.writeFileSync(
-      path.join(frameDir, `frame_${frameId}.jpg`),
-      bgBuffer
-    );
-  }
-
-  // Append to per-camera per-date metadata
-  const metaPath = path.join(baseDir, "meta.json");
-  const meta = fs.existsSync(metaPath)
-    ? JSON.parse(fs.readFileSync(metaPath))
-    : [];
-
-  meta.push({
+  // per-camera per-date metadata
+  appendToArray(path.join(baseDir, "meta.json"), {
     camera_id: cameraId,
     frame_id: msg.frame_id,
     timestamp: msg.timestamp,
@@ -49,35 +64,29 @@ function saveFrame(msg) {
     res_w: msg.res_w,
     res_h: msg.res_h,
   });
-
-  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
 }
 
+/** Deletes preview pictures older than RETENTION_DAYS: recordings/<camera>/<date>/
+ *  only. Anything else in there (video of the nodes, older layouts) is not ours. */
 function purgeOldRecordings() {
   if (!fs.existsSync(RECORDINGS_DIR)) return;
-  const now = Date.now();
-  const cutoff = now - RETENTION_DAYS * 86400 * 1000;
+  const cutoff = Date.now() - RETENTION_DAYS * 86400 * 1000;
 
-  const camDirs = fs.readdirSync(RECORDINGS_DIR);
-  for (const camDir of camDirs) {
+  for (const camDir of fs.readdirSync(RECORDINGS_DIR)) {
     const camPath = path.join(RECORDINGS_DIR, camDir);
-    if (!fs.statSync(camPath).isDirectory()) continue;
-    const dateDirs = fs.readdirSync(camPath);
-    for (const dateDir of dateDirs) {
+    if (DATE.test(camDir) || !fs.statSync(camPath).isDirectory()) continue;
+    for (const dateDir of fs.readdirSync(camPath)) {
       const datePath = path.join(camPath, dateDir);
-      if (!fs.statSync(datePath).isDirectory()) continue;
-      // Parse date string (YYYY-MM-DD) to timestamp
-      const dateTs = new Date(dateDir + "T00:00:00Z").getTime();
-      if (isNaN(dateTs) || dateTs < cutoff) {
+      if (!DATE.test(dateDir) || !fs.statSync(datePath).isDirectory()) continue;
+      if (new Date(dateDir + "T00:00:00Z").getTime() < cutoff) {
         fs.rmSync(datePath, { recursive: true, force: true });
-        console.log(`[retention] Purged old recording: ${camDir}/${dateDir}`);
+        console.log(`[retention] Purged old previews: ${camDir}/${dateDir}`);
       }
     }
-    // Remove empty camera dirs
-    if (fs.existsSync(camPath) && fs.readdirSync(camPath).length === 0) {
+    if (fs.readdirSync(camPath).length === 0) {
       fs.rmdirSync(camPath);
     }
   }
 }
 
-module.exports = { saveFrame, purgeOldRecordings };
+module.exports = { saveFrame, purgeOldRecordings, appendToArray, RECORDINGS_DIR };

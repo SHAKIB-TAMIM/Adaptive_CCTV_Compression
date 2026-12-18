@@ -8,8 +8,8 @@ const { spawn, exec } = require('child_process');
 const fs = require('fs');
 const dgram = require('dgram');
 
-//impoerting storage
-const { saveFrame, purgeOldRecordings } = require("./storage");
+// recordings: preview pictures (storage) and what the nodes recorded (playback)
+const { saveFrame, purgeOldRecordings, RECORDINGS_DIR } = require("./storage");
 const yaml = require("js-yaml");
 
 
@@ -30,38 +30,13 @@ const VIEW_NS = '/view';
 const streamNS = io.of(STREAM_NS);
 const viewNS = io.of(VIEW_NS);
 
-// Default namespace: receive audio events from audio_monitor.py and forward to dashboard
+// Default namespace: audio events from audio_monitor.py, shown on the dashboard. They are
+// not drawn on the heat map: one microphone does not tell where a sound comes from.
 io.on('connection', (socket) => {
   socket.on('audio_event', (data) => {
     // Add server timestamp and forward to all dashboard clients
     data.server_ts = Date.now();
     viewNS.emit('audio_event', data);
-
-    // Integrate audio events into heatmap: high-confidence impulse/sustained sounds
-    // contribute a centered heatmap point (we don't know spatial location from audio alone)
-    const audioHeatmapTypes = ['gunshot', 'explosion', 'alarm', 'siren', 'glass_break', 'car_horn'];
-    if (data.confidence >= 0.6 && audioHeatmapTypes.includes(data.event_type)) {
-      const camId = data.camera_id || 'camera_0';
-      if (!heatmaps[camId]) heatmaps[camId] = [];
-      const now = Date.now();
-      // Inject a spread cluster at frame center to indicate audio event location
-      const audioWeight = data.confidence * 4.0; // High weight for audio events
-      const gridRes = { w: 1/320, h: 1/240 };
-      const spreadPts = spreadPoint(0.5, 0.5, audioWeight, gridRes);
-      for (const sp of spreadPts) {
-        heatmaps[camId].push({
-          x: sp.x, y: sp.y,
-          ttl: now + 120 * 1000, // 2 minute decay for audio events
-          createdAt: now,
-          weight: sp.w,
-        });
-      }
-      // Trim to capacity
-      if (heatmaps[camId].length > HEATMAP_MAX_POINTS) {
-        heatmaps[camId].sort((a, b) => a.createdAt - b.createdAt);
-        heatmaps[camId] = heatmaps[camId].slice(-HEATMAP_MAX_POINTS);
-      }
-    }
   });
 });
 
@@ -268,8 +243,13 @@ const BANDWIDTH_MONITOR_INTERVAL_MS = 3000;
 const BANDWIDTH_THRESHOLD_KBPS = 128;
 let metricsLog = [];
 
-// Storage paths
-const DATA_DIR = path.join(__dirname, 'experiments');
+// Names from outside that become part of a path or a command: letters, digits, _ . -
+const plainName = v => String(v).replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^\.+/, '_');
+
+// Storage paths. DATA_DIR holds the pictures of /sample and /reconstruct and is
+// cleaned up after a week. It used to be called "experiments", the name of the
+// repository's research data, which a container setup had mounted there.
+const DATA_DIR = path.join(__dirname, 'samples');
 const METRICS_CSV = path.join(__dirname, 'metrics_log.csv');
 const CONTROL_CSV = path.join(__dirname, 'control_log.csv');
 const MOTION_CSV = path.join(__dirname, 'motion_log.csv');
@@ -282,7 +262,7 @@ if (!fs.existsSync(MOTION_CSV))  fs.writeFileSync(MOTION_CSV,  'timestamp,camera
 
 // Event log
 const EVENT_CSV = path.join(__dirname, 'event_log.csv');
-const EVENTS_DIR = path.join(__dirname, 'events');
+const EVENTS_DIR = process.env.CCTV_EVENT_DIR || path.join(__dirname, 'events');
 if (!fs.existsSync(EVENT_CSV))  fs.writeFileSync(EVENT_CSV, 'timestamp,camera_id,event_id,risk,state,frame_id,num_rois,hour\n');
 if (!fs.existsSync(EVENTS_DIR)) fs.mkdirSync(EVENTS_DIR, { recursive: true });
 
@@ -375,7 +355,12 @@ function addMetricSnapshot(sioKbps, udpKbps, clients, cameraId = "camera_0") {
     ? Object.values(archiveByCam).reduce((a, b) => a + b, 0)
     : (archiveByCam[cameraId] || 0);
   const storageArchiveGB = archiveBytes / 1e9;
-  const storageTotalGB = storageStreamGB + storageArchiveGB;
+  // Recording policy v2 sends its event clips over the same UDP port, so their
+  // bytes are in udpKbps already and must not be added a second time.
+  const clipsInStream = cameraId === 'aggregate'
+    ? cameras.filter(c => c.clips_in_stream).reduce((a, c) => a + (archiveByCam[c.id] || 0), 0)
+    : (cam && cam.clips_in_stream ? archiveBytes : 0);
+  const storageTotalGB = storageStreamGB + storageArchiveGB - clipsInStream / 1e9;
 
   const snapshot = {
     timestamp: new Date().toISOString(),
@@ -439,7 +424,7 @@ streamNS.on('connection', (socket) => {
         cam.last_seen = new Date().toISOString();
       }
 
-      // 🔹 SAVE COMPRESSED FRAME TO DISK (unified recording)
+      // 🔹 Preview picture to disk, unless the node records by itself
       saveFrame(msg);
 
       // 🔹 Track codec adaptation state for metrics / CSV logging
@@ -453,6 +438,8 @@ streamNS.on('connection', (socket) => {
         if (msg.res_w !== undefined) cam.res_w = msg.res_w;
         if (msg.res_h !== undefined) cam.res_h = msg.res_h;
         if (msg.gop_size !== undefined) cam.gop_size = msg.gop_size;
+        if (msg.clips_in_stream !== undefined) cam.clips_in_stream = msg.clips_in_stream;
+        cam.fixed_quality = !!msg.fixed_quality;
       }
 
       // Track risk per camera
@@ -563,11 +550,17 @@ setInterval(() => {
     return;
   }
 
-  let controlMsg = { bg_quality: 30, roi_quality: 90, bg_scale: 0.6, detect_every_n: 3, ...userControl };
+  // Nodes that send what they store (recording policy v2) have one fixed quality.
+  // The detection interval is not touched: it changes the alarm rule, not the rate.
+  if (cameras.every(c => c.status !== "online" || c.fixed_quality)) {
+    socketIoBytes = 0;
+    return;
+  }
+  let controlMsg = { bg_quality: 30, roi_quality: 90, bg_scale: 0.6, ...userControl };
   if (totalKbps > BANDWIDTH_THRESHOLD_KBPS * 2) {
-    controlMsg = { bg_quality: 5, roi_quality: 60, bg_scale: 0.2, detect_every_n: 10, ...userControl };
+    controlMsg = { bg_quality: 5, roi_quality: 60, bg_scale: 0.2, ...userControl };
   } else if (totalKbps > BANDWIDTH_THRESHOLD_KBPS) {
-    controlMsg = { bg_quality: 10, roi_quality: 80, bg_scale: 0.4, detect_every_n: 5, ...userControl };
+    controlMsg = { bg_quality: 10, roi_quality: 80, bg_scale: 0.4, ...userControl };
   }
   streamNS.emit('control', controlMsg);
 
@@ -894,41 +887,33 @@ app.get('/heatmap/:cameraId', (req, res) => {
 
 // ===================== UNIFIED RECORDING API =====================
 
+const playback = require("./playback")(RECORDINGS_DIR, EVENTS_DIR);
+
 // GET /recordings — list available recording dates per camera
 app.get('/recordings', (req, res) => {
-  const REC_DIR = path.join(__dirname, 'recordings');
-  if (!fs.existsSync(REC_DIR)) return res.json({});
-  const result = {};
-  const camDirs = fs.readdirSync(REC_DIR).filter(d => d.startsWith('camera_'));
-  for (const camDir of camDirs) {
-    const dates = fs.readdirSync(path.join(REC_DIR, camDir)).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
-    result[camDir] = dates;
-  }
-  res.json(result);
+  res.json(playback.cameras());
 });
 
-// GET /recordings/:cameraId/:date — list frames for a camera+date
+// GET /recordings/:cameraId/:date — list pictures for a camera+date, in the order of time
 app.get('/recordings/:cameraId/:date', (req, res) => {
-  const { cameraId, date } = req.params;
-  const frameDir = path.join(__dirname, 'recordings', cameraId, date, 'frames');
-  if (!fs.existsSync(frameDir)) return res.json([]);
-  const frames = fs.readdirSync(frameDir)
-    .filter(f => f.endsWith('.jpg'))
-    .sort();
-  res.json(frames);
+  res.json(playback.list(req.params.cameraId, req.params.date));
 });
 
-// GET /recordings/:cameraId/:date/frame/:frameName — serve a specific frame
-app.get('/recordings/:cameraId/:date/frame/:frameName', (req, res) => {
-  const { cameraId, date, frameName } = req.params;
-  const framePath = path.join(__dirname, 'recordings', cameraId, date, 'frames', frameName);
-  if (!fs.existsSync(framePath)) return res.status(404).send('Frame not found');
-  res.sendFile(framePath);
+// GET /recordings/:cameraId/:date/frame/:frameName — serve a specific picture
+app.get('/recordings/:cameraId/:date/frame/:frameName', async (req, res) => {
+  try {
+    const file = await playback.picture(req.params.cameraId, req.params.date, req.params.frameName);
+    if (!file) return res.status(404).send('Frame not found');
+    res.sendFile(file);
+  } catch (err) {
+    console.error('[playback]', err.message);
+    res.status(500).json({ error: 'the picture could not be decoded' });
+  }
 });
 
 // ===================== HTTP Endpoints =====================
 app.get('/config/:profile', (req, res) => {
-  const profile = req.params.profile;
+  const profile = plainName(req.params.profile);
   const configPath = path.join(__dirname, '..', 'configs', `${profile}.yaml`);
   if (fs.existsSync(configPath)) {
       try {
@@ -971,7 +956,7 @@ app.get('/metrics/live', (req, res) => {
 app.post('/sample', async (req, res) => {
   try {
     const payload = req.body || {};
-    const experimentId = payload.experiment_id || `exp_${Date.now()}`;
+    const experimentId = plainName(payload.experiment_id || `exp_${Date.now()}`);
     const cameraId    = payload.camera_id || 'camera_0';
     const expDir = path.join(DATA_DIR, experimentId);
     if (!fs.existsSync(expDir)) fs.mkdirSync(expDir, { recursive: true });
@@ -1076,19 +1061,20 @@ app.post('/event', (req, res) => {
   try {
     const p = req.body || {};
     const cameraId = p.camera_id || "camera_0";
-    // ids become file names: keep them to safe characters (no path separators)
-    const safeId    = v => String(v).replace(/[^A-Za-z0-9_.-]/g, '_');
-    const eventId   = safeId(p.event_id || `evt_${Date.now()}`);
+    const eventId   = plainName(p.event_id || `evt_${Date.now()}`);
     // coalesced evidence (event_archive video-v2): the archive holding this onset
-    const archiveId = p.archive_id ? safeId(p.archive_id) : null;
+    const archiveId = p.archive_id ? plainName(p.archive_id) : null;
     const risk      = Number(p.risk      || 0);
     const state     = p.state     || 'unknown';
     const frameId   = p.frame_id  || '';
     const numRois   = Number(p.num_rois  || 0);
-    const hour      = Number(p.hour      || -1);
+    const hour      = Number(p.hour      ?? -1);
     const rois      = p.rois      || [];
 
-    const ts = new Date().toISOString();
+    // Nodes try again until an event has arrived (edge-node/server_link.py): it can
+    // come late, hence its own time, and twice when only the answer got lost
+    if (eventLog.some(e => e.eventId === eventId)) return res.json({ success: true, event_id: eventId });
+    const ts = new Date(p.t ? p.t * 1000 : Date.now()).toISOString();
 
     // Append to CSV
     const row = `${ts},${cameraId},${eventId},${risk},${state},${frameId},${numRois},${hour}\n`;
@@ -1119,16 +1105,13 @@ app.get('/events', (req, res) => {
   res.json(eventLog);
 });
 
-// POST /ptz_trigger — PTZ pre-positioning command from audio_monitor
-// Forwards an "audio_scan" PTZ command to the edge node(s)
+// POST /ptz_trigger {camera_id, spatial_x, spatial_y}: turn a camera toward a place in
+// its picture (0..1 from the left and from the top). Forwarded to the edge node(s)
 app.post('/ptz_trigger', (req, res) => {
   try {
     const p = req.body || {};
-    console.log(`[PTZ] Audio trigger: ${p.event_type} conf=${p.confidence} x=${p.spatial_x} y=${p.spatial_y}`);
-    // Forward to edge nodes (stream namespace)
+    console.log(`[PTZ] ${p.camera_id || 'all cameras'}: x=${p.spatial_x} y=${p.spatial_y}`);
     streamNS.emit('ptz_audio_trigger', p);
-    // Also broadcast to dashboard for visual notification
-    viewNS.emit('ptz_audio_trigger', p);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1145,8 +1128,8 @@ function runFFmpeg(cmd) {
   });
 }
 app.post("/reconstruct", async (req, res) => {
-  const experimentId = req.body.experiment_id || `auto_${Date.now()}`;
-  const outDir = path.join(__dirname, "experiments", experimentId);
+  const experimentId = plainName(req.body.experiment_id || `auto_${Date.now()}`);
+  const outDir = path.join(DATA_DIR, experimentId);
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 
   const origPath = path.join(outDir, "orig_ffmpeg.jpg");
@@ -1196,7 +1179,7 @@ let pendingSampleRequest = null;
 
 app.post('/request_sample', (req, res) => {
   try {
-    const experimentId = req.body.experiment_id || `exp_${Date.now()}`;
+    const experimentId = plainName(req.body.experiment_id || `exp_${Date.now()}`);
     console.log(`[HTTP] /request_sample received for experiment: ${experimentId}`);
 
     // Store resolver to trigger when /sample arrives
@@ -1229,10 +1212,10 @@ app.post('/request_sample', (req, res) => {
 // GET list of recorded frames
 app.get("/playback/list", (req, res) => {
   try {
-    const date = req.query.date;
-    if (!date) return res.status(400).json({ error: "date required" });
+    if (!req.query.date) return res.status(400).json({ error: "date required" });
+    const date = plainName(req.query.date);
 
-    const baseDir = path.join(__dirname, "recordings", date, "bg");
+    const baseDir = path.join(RECORDINGS_DIR, date, "bg");
     if (!fs.existsSync(baseDir)) return res.json([]);
 
     const frames = fs.readdirSync(baseDir)
@@ -1249,16 +1232,15 @@ app.get("/playback/list", (req, res) => {
 // POST reconstruct a single frame
 app.post("/playback/frame", async (req, res) => {
   try {
-    const { date, frame } = req.body;
-    if (!date || !frame) {
+    if (!req.body.date || !req.body.frame) {
       return res.status(400).json({ error: "date and frame required" });
     }
+    const date = plainName(req.body.date), frame = plainName(req.body.frame);
 
-    const bgPath = path.join(__dirname, "recordings", date, "bg", frame);
-    const roiDir = path.join(__dirname, "recordings", date, "roi");
+    const bgPath = path.join(RECORDINGS_DIR, date, "bg", frame);
+    const roiDir = path.join(RECORDINGS_DIR, date, "roi");
     const metaPath = path.join(
-      __dirname,
-      "recordings",
+      RECORDINGS_DIR,
       date,
       "meta",
       frame.replace(".jpg", ".json")
@@ -1307,8 +1289,8 @@ app.post("/playback/frame", async (req, res) => {
 
 app.get("/playback/:date", (req, res) => {
   try {
-    const date = req.params.date;
-    const base = path.join(__dirname, "recordings", date);
+    const date = plainName(req.params.date);
+    const base = path.join(RECORDINGS_DIR, date);
     const metaPath = path.join(base, "meta.json");
 
     if (!fs.existsSync(metaPath)) {
@@ -1324,8 +1306,8 @@ app.get("/playback/:date", (req, res) => {
 
 app.get("/frame/:date/:id", (req, res) => {
   try {
-    const { date, id } = req.params;
-    const base = path.join(__dirname, "recordings", date);
+    const id = req.params.id, date = plainName(req.params.date);
+    const base = path.join(RECORDINGS_DIR, date);
     const meta = JSON.parse(fs.readFileSync(path.join(base, "meta.json")));
 
     const entry = meta.find(f => f.frame_id == id);
@@ -1351,7 +1333,8 @@ app.get("/frame/:date/:id", (req, res) => {
 // ===================== RETENTION & HOUSEKEEPING =====================
 
 const RETENTION_INTERVAL_MS = 3600000; // 1 hour
-const RETENTION_DAYS = 7; // days to keep recordings/CSVs/events
+const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 7);               // previews, CSVs
+const EVENT_RETENTION_DAYS = Number(process.env.EVENT_RETENTION_DAYS || 30);   // event clips: evidence
 
 function rotateCsv(filePath, header) {
   if (!fs.existsSync(filePath)) return;
@@ -1378,14 +1361,14 @@ function rotateCsv(filePath, header) {
 }
 
 function runHousekeeping() {
-  // Purge old recordings (7 days)
+  // Purge old preview pictures
   try { purgeOldRecordings(); } catch (e) { console.error('[retention] Recording purge error:', e.message); }
 
-  // Purge old event directories (7 days)
+  // Purge old event directories
   try {
     if (fs.existsSync(EVENTS_DIR)) {
       const now = Date.now();
-      const cutoff = now - 7 * 86400 * 1000;
+      const cutoff = now - EVENT_RETENTION_DAYS * 86400 * 1000;
       const entries = fs.readdirSync(EVENTS_DIR);
       for (const entry of entries) {
         const entryPath = path.join(EVENTS_DIR, entry);
@@ -1403,7 +1386,7 @@ function runHousekeeping() {
   rotateCsv(MOTION_CSV, 'timestamp,camera_id,experiment_id,frame_id,motion_percent,num_rois,rois_json');
   rotateCsv(EVENT_CSV, 'timestamp,camera_id,event_id,risk,state,frame_id,num_rois,hour');
 
-  // Clean up old experiments/ dirs (7 days)
+  // Clean up old samples (7 days)
   try {
     if (fs.existsSync(DATA_DIR)) {
       const now = Date.now();
@@ -1420,14 +1403,17 @@ function runHousekeeping() {
         } catch (e) { /* race condition, skip */ }
       }
     }
-  } catch (e) { console.error('[retention] Experiment purge error:', e.message); }
+  } catch (e) { console.error('[retention] Sample purge error:', e.message); }
 }
+
+// stop.sh, Ctrl+C: leave through exit(), so that playback removes its pictures
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 
 // Run on startup + every hour
 runHousekeeping();
 setInterval(runHousekeeping, RETENTION_INTERVAL_MS);
 
-console.log(`[retention] Housekeeping every ${RETENTION_INTERVAL_MS/60000} minutes (${RETENTION_DAYS} day retention)`);
+console.log(`[retention] Housekeeping every ${RETENTION_INTERVAL_MS/60000} minutes (previews ${RETENTION_DAYS} days, event clips ${EVENT_RETENTION_DAYS} days)`);
 
 // Start server
 const PORT = process.env.PORT || 5000;

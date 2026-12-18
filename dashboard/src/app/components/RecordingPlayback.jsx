@@ -3,6 +3,7 @@
 import { useEffect, useState, useRef } from "react";
 
 const API_URL = "http://localhost:5000";
+const PICTURE_MS = 200;      // the server lists five pictures per second (server/playback.js)
 
 export default function RecordingPlayback() {
   const [recordings, setRecordings] = useState({});
@@ -13,7 +14,17 @@ export default function RecordingPlayback() {
   const [playing, setPlaying] = useState(false);
   const [cameras, setCameras] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [speed, setSpeed] = useState(1);
   const timerRef = useRef(null);
+
+  // the first camera with recordings and its last day, unless one is chosen already
+  const applyRecordings = (data) => {
+    setRecordings(data);
+    const cam = Object.keys(data).find((id) => data[id].length > 0);
+    if (!cam) return;
+    setSelectedCam((chosen) => chosen || cam);
+    setSelectedDate((chosen) => chosen || data[cam][data[cam].length - 1]);
+  };
 
   useEffect(() => {
     fetch(`${API_URL}/cameras`)
@@ -24,14 +35,15 @@ export default function RecordingPlayback() {
       .catch(() => {});
     fetch(`${API_URL}/recordings`)
       .then((r) => r.json())
-      .then(setRecordings)
+      .then(applyRecordings)
       .catch(() => {});
   }, []);
 
   const refreshRecordings = () => {
     fetch(`${API_URL}/recordings`)
       .then((r) => r.json())
-      .then(setRecordings)
+      .then(applyRecordings)
+      .then(loadFrames)
       .catch(() => {});
   };
 
@@ -66,14 +78,17 @@ export default function RecordingPlayback() {
           }
           return next;
         });
-      }, 66);
+      }, PICTURE_MS / speed);
     }
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [playing, frames.length]);
+  }, [playing, frames.length, speed]);
 
   const currentFrame = frames[currentFrameIdx];
+  // pictures of recorded video are named <time>_<state>_<file>~<ms>.jpg
+  const named = /^(\d{2})-(\d{2})-(\d{2})_([a-z]+)_/.exec(currentFrame || "");
+  const camIds = [...new Set([...cameras.map((c) => c.id), ...Object.keys(recordings)])];
 
   return (
     <div className="bg-slate-950/40 border border-slate-900 backdrop-blur-md rounded-2xl p-5 shadow-2xl flex flex-col gap-4">
@@ -88,12 +103,12 @@ export default function RecordingPlayback() {
           <label className="block text-[10px] text-slate-500 uppercase tracking-wider font-semibold mb-1">Camera</label>
           <select
             value={selectedCam}
-            onChange={(e) => setSelectedCam(e.target.value)}
+            onChange={(e) => { setSelectedCam(e.target.value); setSelectedDate((recordings[e.target.value] || []).slice(-1)[0] || ""); }}
             className="w-full bg-slate-900 border border-slate-800 text-slate-300 text-xs rounded-lg p-2 focus:outline-none focus:border-purple-500"
           >
             <option value="">Select camera</option>
-            {cameras.map((cam) => (
-              <option key={cam.id} value={cam.id}>{cam.name || cam.id}</option>
+            {camIds.map((id) => (
+              <option key={id} value={id}>{cameras.find((c) => c.id === id)?.name || id}</option>
             ))}
           </select>
         </div>
@@ -125,6 +140,12 @@ export default function RecordingPlayback() {
             className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg transition-colors"
           >
             ↻ Refresh
+          </button>
+          <button
+            onClick={() => setSpeed(speed === 1 ? 4 : 1)}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg transition-colors font-mono"
+          >
+            {speed}×
           </button>
         </div>
 
@@ -174,7 +195,9 @@ export default function RecordingPlayback() {
       {/* Frame info */}
       {currentFrame && (
         <div className="text-[10px] text-slate-500 font-mono">
-          File: {currentFrame} | Camera: {selectedCam} | Date: {selectedDate}
+          {named
+            ? `Time: ${named[1]}:${named[2]}:${named[3]} | ${named[4] === "event" ? "EVENT CLIP, full size" : `Stream, ${named[4].toUpperCase()}`}`
+            : `File: ${currentFrame}`} | Camera: {selectedCam} | Date: {selectedDate}
         </div>
       )}
     </div>
