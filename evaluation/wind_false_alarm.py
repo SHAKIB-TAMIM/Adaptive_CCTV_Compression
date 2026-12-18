@@ -7,7 +7,11 @@ day_empty.mp4, 26 s), through the evaluated node's per-frame logic
 Found while timing the node (2026-12-16); post hoc, one clip, not a test of
 the calibrated rule's error rate (that is C73, on UCF-Crime's normal videos).
 
-Run: python3 evaluation/wind_false_alarm.py --out experiments/wind_false_alarm_20261217
+Since 2026-12-17 also the rule of recording policy v2 with the node's motion
+analysis. The clip is the reason v2 asks for a person or a vehicle, so this
+shows that the fix works here, not how often it fails elsewhere.
+
+Run: python3 evaluation/wind_false_alarm.py --out experiments/wind_false_alarm_v2_20261217
 """
 import argparse
 import json
@@ -25,7 +29,8 @@ import w3_event_recall as rec  # noqa: E402
 
 FPS = 15.0
 RULES = {"hand-set": None,
-         "calibrated": "experiments/risk_calibration_20261206/risk_model_learned.json"}
+         "calibrated": "experiments/risk_calibration_20261206/risk_model_learned.json",
+         "v2": "configs/alarm_rule_v2.json"}
 
 
 def main():
@@ -39,7 +44,7 @@ def main():
     out = {"clip": a.clip, "loop_fps": FPS, "rules": {}}
     for name, path in RULES.items():
         settings = rm.load_settings(ROOT / path) if path else None
-        runner = rec.Runner("REF", 14, FPS, model=settings)
+        runner = rec.Runner("REF", 14, FPS, model=settings, motion=name == "v2")
         cap = cv2.VideoCapture(str(ROOT / a.clip))
         step = cap.get(cv2.CAP_PROP_FPS) / FPS
         states, detected, i, j = [], 0, 0, 0

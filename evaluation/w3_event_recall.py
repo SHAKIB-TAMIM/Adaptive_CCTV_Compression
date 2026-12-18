@@ -52,7 +52,8 @@ sys.path.insert(0, str(ROOT / "edge-node"))
 from temporal_policy import (  # noqa: E402
     TimeWindowBuffer, buffer_integrity, state_stride,
     STATE_NORMAL, STATE_CRITICAL)
-from risk_model import RiskModel  # noqa: E402  (score + state machine of the live node)
+from motion_regions import MotionRegions  # noqa: E402
+from risk_model import RiskModel, small_size  # noqa: E402  (score + state machine of the live node)
 
 SRC = ROOT / "experiments" / "phase2_w2w3_20261116" / "sources"
 CLIPS = [
@@ -90,12 +91,15 @@ class Runner:
     """One policy x hour replay of the live per-frame logic.
 
     `model` is a risk-model settings dict (risk_model.load_settings); None =
-    the original model. After each step, `last` holds the frame's original
-    risk, CRITICAL score, ROI area fraction and scene change."""
+    the original model. `motion`: also the node's motion analysis (recording
+    policy v2: undetected movers and a moving camera raise ALERT); off in
+    every result before 2026-12-17. After each step, `last` holds the frame's
+    original risk, CRITICAL score, ROI area fraction and scene change."""
 
-    def __init__(self, policy, hour, fps, model=None):
+    def __init__(self, policy, hour, fps, model=None, motion=False):
         self.policy, self.hour, self.fps = policy, hour, fps
         self.rm = RiskModel(model, fps)
+        self.motion = MotionRegions(fps) if motion else None
         self.last = {}
         self.state = STATE_NORMAL
         self.rois = []
@@ -153,8 +157,13 @@ class Runner:
         px = sum(max(0, r["bbox"][2] - r["bbox"][0]) * max(0, r["bbox"][3] - r["bbox"][1])
                  for r in self.rois)
         area = min(px / max(h * w, 1), 1.0)
-        self.state, prev = self.rm.step(self.rois, area, self.hour, scene, gray)
-        self.last = {"risk": self.rm.risk, "score": self.rm.score, "area": area, "scene": scene}
+        small, moving = None, False
+        if self.motion is not None:
+            small = cv2.resize(gray, small_size(w, h), interpolation=cv2.INTER_AREA)
+            self.motion.update(gray, self.rois, small)
+            moving = bool(self.motion.movers) or self.motion.view.moving
+        self.state, prev = self.rm.step(self.rois, area, self.hour, scene, gray, moving=moving, small=small)
+        self.last = {"risk": self.rm.risk, "score": self.rm.score, "area": area, "scene": scene, "moving": moving}
         self.timeline.append((t, self.state))
         # event archive bookkeeping (pre buffer fed with every analysed frame)
         if prev != STATE_CRITICAL and self.state == STATE_CRITICAL:
