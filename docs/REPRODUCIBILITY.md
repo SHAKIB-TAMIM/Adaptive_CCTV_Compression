@@ -41,6 +41,10 @@ Note for verification: OpenCV's bundled decoder returned no frames for AV1 on th
   - `experiments/forensics_v2_20261207/PREREGISTRATION.md`
   - the protocol header of `evaluation/risk_calibration.py`
 
+## Recording policy and alarm rule
+
+Since 2026-12-17 the node runs recording policy v2 and alarm rule v2 by default. Every result up to C99 was measured with policy v1, and with the rule its row names. To repeat one of them, add `--policy v1` (node, `node_benchmark.py`, `live_roi_smoke.py`) and name the rule with `--risk-model original` (hand-set) or `--risk-model experiments/risk_calibration_20261206/risk_model_learned.json` (calibrated). The offline evaluations take their settings from their own tables and are not affected.
+
 ## Result groups → commands
 
 | Claims | Result | Command (from the repository root) |
@@ -96,20 +100,30 @@ Note for verification: OpenCV's bundled decoder returned no frames for AV1 on th
 | C96 | Speed of the node as the paper describes it: every frame analysed, ROI recorder, event archives, preview, no UDP stream (`--record --no-stream`) | `bash experiments/ops/bench_node_v4_20261216.sh`, then `bench_sustained_20261216.sh` (five minutes of CRITICAL), `bench_meva_20261216.sh` (real 1080p cameras), `bench_meva720_20261217.sh` (the same at 720p), `bench_memory2_20261217.sh` (ten minutes of memory), `x265_alone_20261216.py`. **Leave the machine alone while they run**: even printing long output in another window lowers the rates |
 | C97 | Smaller-device proxy with that node | last block of `bench_node_v4_20261216.sh` (needs the user systemd manager's cpu controller) |
 | C98 | Both risk rules on trees in strong wind, nobody in view | `python3 evaluation/wind_false_alarm.py --out experiments/wind_false_alarm_20261217` |
+| C99 | Detection by light and speed on three CDnet-2014 scenes | `edge-node/venv/bin/python evaluation/detection_light_speed.py --out experiments/detection_light_speed_20261217` |
+| C100 | Small, faint and colour manipulations: frame signature `yuv-64-v2` against that of C50–C52 | `python3 evaluation/forensics_v3.py --out experiments/forensics_v3_20261217 --stage test`, then `--stage read` (rule `configs/content_rule_v3.json`) |
+| C101 | Live check of recording policy v2 (real `capture_stream.py`, local receiver) | `python3 evaluation/live_roi_smoke.py --out experiments/live_v2c_20261217` |
+| C102 | Camera control with a simulated camera on the ADOC day | `python3 evaluation/ptz_simulation.py --out experiments/ptz_simulation_20261218 --dev`, then without `--dev` (test half) |
+| C103 | Sounds of danger through the node's sound chain (SESA, ESC-50; downloads approved 2026-12-18, `experiments/sounds_20261218/fetch.sh`) | `python3 -I evaluation/sound_alarms.py --stage scores --out experiments/sounds_20261218`, then `--stage dev` and `--stage test` |
+| C104 | Person numbers on the ADOC walkway | `python3 evaluation/person_tracking.py --stage detect --out experiments/person_tracking_20261218` then `--stage dev` and `--stage test` |
+| C105 | Alarm rule v2: development and the one test (UCF-Crime test half, routine cameras, ADOC day) | `python3 evaluation/alarm_rule_v2.py --stage dev --out experiments/alarm_rule_v2_20261217`, then `--stage test` (needs `experiments/adoc_scores_20261217`, from `evaluation/adoc_scores.py --part 1..4`) |
+| C106 | Full-day storage of policy v2 on the ADOC walkway | `python3 evaluation/adoc_storage_v2.py --states experiments/alarm_rule_v2_20261217/adoc_states_v2.json --out experiments/adoc_storage_v2_20261217 --shard i/2 --long` for i = 0, 1, then `--read` (about 2.7 h; needs C105's states and C81's run); event clips on the graphics chip: `--events-only gpu` (about 10 min), `--read --events-from experiments/adoc_storage_v2_20261217/events_gpu.jsonl`, picture quality `python3 evaluation/adoc_event_quality.py part4_044 part3_020` |
+| C107 | Bandwidth of policy v2 on the 14 ROI scenes, with detection at the matched points | `bash experiments/ops/hold_test_20261217.sh`; `python3 evaluation/g1_calibration.py --stage map --scenes g1 --out experiments/still_hold_20261217/g1` (and `new`), each followed by `python3 evaluation/g1_map_ci.py --out <dir>`; report `python3 evaluation/hold_report.py --out experiments/still_hold_20261217`; with the node's x265 preset (sizes only) `bash experiments/ops/hold_veryfast_20261218.sh`, report in `experiments/still_hold_vf_20261218/report.txt` |
+| C108 | Speed of the node as `start.sh` runs it (policy v2, alarm rule v2, event clips on the graphics chip), with C96's clips | `bash experiments/ops/bench_node_v5_20261218.sh` on an idle machine on mains power (about 60 min; `evaluation/node_benchmark.py`, finished runs are skipped on a restart) |
 | 3.8 / 4.1 | Codec matrix (x264); 100-frame mAP | `python3 evaluation/g1_calibration.py --stage test --codec libx264 --out <dir>`; `python3 evaluation/g1_calibration.py --stage map --map-frames 100 --out <dir>` (queue: `experiments/ops/queue_cpu_jobs.sh`) |
 | Paper consistency (6.8) | Every number traced to a claims row | `python3 evaluation/audit_paper_numbers.py` (exit 0 = all traced or accepted) |
 
 ## Tests
 
 ```bash
-python3 evaluation/test_event_archive.py
-python3 evaluation/test_onnx_detector.py
-python3 evaluation/test_rate_allocator_equivalence.py
-python3 evaluation/test_risk_model.py
-python3 evaluation/test_camera_manager.py
+for t in evaluation/test_*.py; do python3 "$t" || echo "FAILED: $t"; done
 ```
 
-`test_temporal_policy.py`, `test_roi_recorder.py` and `test_phase4_sota.py` also run with pytest, or through a small runner that calls their `test_*` functions (pytest is not installed on the evaluation machine).
+```bash
+(cd server && npm test)
+```
+
+The Python tests need the system `python3` with onnxruntime and take about 25 minutes on an idle machine; pytest is not needed.
 
 ## Still to do at submission (6.7 final)
 
